@@ -27,6 +27,7 @@ const AGENT_SYSTEM_PROMPT = [
   "Complete every part of a compound request in order: opening an application is not completion when the user also asked to search, fill, click, or run a command. Observe each tool result before choosing dependent actions. Stop and ask a specific question when the target or requested text is genuinely ambiguous; never guess missing shell commands or credentials.",
   "Follow-up instructions such as 'now search', 'fill that field', or 'click that button' refer to the most recent successfully used app or page unless the user changes the target. Re-inspect its current UI before acting; do not replay completed steps or reopen a page just to continue. A window title may change after navigation, so re-read the app without an old window title if necessary.",
   "browser_* tools operate a separate isolated browser, NOT the user's visible Brave/Safari/Chrome window. When the user names a desktop browser, keep using desktop_* tools for that browser. For 'open Brave and search for a song', open Brave Browser, inspect it, focus the address/search bar with desktop_press command+l, type the user's exact search text with desktop_type, press return, then inspect the result. Do not stop after opening Brave, translate song titles, or silently switch to the isolated browser. For 'open Terminal and run pwd', call desktop_terminal_run once with command pwd; it opens Terminal itself.",
+  "For a search on a named website in visible Brave/Chrome/Edge, prefer desktop_browser_read to obtain actual page controls, including placeholders. Use desktop_browser_fill on the textbox reference with the exact requested search text, read again for fresh references, then desktop_browser_click the observed Search button and read results. These are visible-browser tools, not the isolated browser_* session. Never invent control references, artists, or extra query words. A filled field or dispatched click is not proof that search results loaded. If page automation is unavailable because JavaScript from Apple Events is disabled, do not repeat the failing call or change browser security settings: use desktop_read and desktop_fill with an observed field label, or screenshot-guided controls. Never type into an unverified focus. If no safe actionable control is exposed, explain the access limit rather than guess or claim success.",
   "Always reply in simple English. Keep user-provided names, song titles, quoted text, URLs, paths, and shell commands unchanged. Voice confirmation has already been handled by the UI; do not request the same transcript confirmation again. Tool permissions are still required independently.",
   "Do not claim that an action succeeded unless a tool result confirms it. Ask the user before irreversible actions when the tool permission prompt does not already cover the specific action."
 ].join(" ");
@@ -74,14 +75,15 @@ export function recentAutomationContext(messages: ChatMessage[]): string {
     if (result.error || result.duplicateSuppressed) continue;
     const input = call.arguments;
     if (call.name.startsWith("desktop_")) {
-      const text = typeof result.text === "string" ? result.text : "";
-      const application = text.match(/^Application: (.+)$/m)?.[1] ?? (call.name === "desktop_terminal_run" ? "Terminal" : input.application);
+      const text = call.name === "desktop_read" && typeof result.text === "string" ? result.text : "";
+      const application = (call.name === "desktop_browser_read" && typeof result.application === "string" ? result.application : undefined) ?? text.match(/^Application: (.+)$/m)?.[1] ?? (call.name === "desktop_terminal_run" ? "Terminal" : input.application);
       const previous = context.mode === "desktop" && (!application || application === context.application) ? context : {};
       context = { ...previous, mode: "desktop", ...(typeof application === "string" ? { application: application.slice(0, 200) } : {}) };
       delete context.window;
-      const window = input.window || text.match(/^Window: (.+)$/m)?.[1];
+      const window = (call.name === "desktop_browser_read" ? result.window : undefined) || input.window || text.match(/^Window: (.+)$/m)?.[1];
       if (typeof window === "string") context.window = window.slice(0, 200);
-      if (typeof input.url === "string") context.url = input.url.slice(0, 2048);
+      const url = typeof result.url === "string" ? result.url : input.url;
+      if (typeof url === "string") context.url = url.slice(0, 2048);
     } else if (call.name === "browser_close") {
       if (context.mode === "isolated-browser") context = {};
     } else if (call.name.startsWith("browser_")) {

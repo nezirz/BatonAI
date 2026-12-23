@@ -92,21 +92,21 @@ test("screenshots capture the window bounds used for normalized clicks", { skip:
     if (command.endsWith("sips")) await writeFile(args.at(-1), Buffer.from("test-image"));
     return { stdout: "", stderr: "" };
   });
-  session.runScript = async args => args[0] === "exists" ? args[1] : "-800,200,800,600";
+  session.runScript = async args => args[0] === "exists" ? args[1] : args[0] === "window" ? "Safari main" : "-800,200,800,600";
   await session.prepare("Safari");
   const screenshot = await session.screenshot();
   assert.equal(screenshot.mediaType, "image/jpeg");
   const capture = calls.find(call => call.command.endsWith("screencapture"));
   assert.deepEqual(capture.args.slice(0, 3), ["-x", "-R", "-800,200,800,600"]);
-  assert.deepEqual(session.lastScreenshot, { application: "Safari", window: "", bounds: "-800,200,800,600" });
+  assert.deepEqual(session.lastScreenshot, { application: "Safari", window: "Safari main", bounds: "-800,200,800,600" });
 });
 
 test("coordinate clicks require a screenshot of the same target and unchanged bounds", async () => {
   const session = new DesktopSession();
-  session.runScript = async args => args[0] === "exists" ? args[1] : "100,200,800,600";
+  session.runScript = async args => args[0] === "exists" ? args[1] : args[0] === "window" ? `${args[1]} main` : "100,200,800,600";
   await session.prepare("Safari");
   await assert.rejects(session.clickAt(0.5, 0.5), /screenshot/i);
-  session.lastScreenshot = { application: "Safari", window: "", bounds: "100,200,800,600" };
+  session.lastScreenshot = { application: "Safari", window: "Safari main", bounds: "100,200,800,600" };
   session.runTargetScript = async action => action === "bounds" ? "101,200,800,600" : "clicked";
   await assert.rejects(session.clickAt(0.5, 0.5), /moved|resized/i);
   session.runTargetScript = async action => action === "bounds" ? "100,200,800,600" : "clicked";

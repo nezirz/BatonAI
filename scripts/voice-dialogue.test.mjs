@@ -121,11 +121,12 @@ test("agent prompt keeps follow-ups in the named browser and preserves prior mes
 test("desktop follow-ups reuse the last target even when the overlay has focus", async () => {
   const session = new DesktopSession();
   const calls = [];
-  session.runScript = async args => { calls.push(args); return args[0] === "frontmost" ? "BatonAI" : args[1]; };
+  session.runScript = async args => { calls.push(args); return args[0] === "frontmost" ? "BatonAI" : args[0] === "window" ? "YouTube - Brave" : args[1]; };
   await session.prepare("Brave");
   const target = await session.prepare();
   assert.equal(target.targetApplication, "Brave Browser");
-  assert.deepEqual(calls.at(-1), ["exists", "Brave Browser"]);
+  assert.deepEqual(calls.at(-2), ["exists", "Brave Browser"]);
+  assert.equal(target.targetWindow, "YouTube - Brave");
   session.runTargetScript = async (_action, args) => args[0];
   assert.equal(await session.press("command+l"), "command+l");
 });
