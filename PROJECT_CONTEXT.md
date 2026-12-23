@@ -1,0 +1,52 @@
+# BatonAI project context
+
+This file is the working source of truth for scope and architecture. Update it when a slice is completed or a decision changes so later work extends the same design.
+
+## Product goal
+
+BatonAI is a local-first, model-agnostic agent platform. Provider choice must not change the agent, tool registry, permission checks, or conversation contract. Cloud processing requires an explicit per-run opt-in; private-data runs must stay on a configured local model.
+
+## Current implementation
+
+- `src/providers/base`: shared request, response, capability, and streaming types plus HTTP/SSE support.
+- `src/providers/base/image-context.ts`: shared bounded image-history preparation; provider requests retain at most the four newest image-bearing messages and 5.8 million encoded image characters, while full local UI history can be restored.
+- `src/providers/base/text-context.ts`: conservative text budget based on catalog context windows (16K-token fallback; 68% input allocation; four characters per estimated token), shortening older content only in provider requests.
+- `src/providers/{ollama,anthropic,openai}`: Ollama, Anthropic, OpenAI and OpenAI-compatible adapters. Adapter names match `ProviderKind` values (`compatible` for compatible endpoints).
+- `src/router`: capability-aware selection and cloud/private routing policy.
+- `src/agent`: provider-independent tool loop and per-call authorization. `AgentEngine.stream` emits response text while retaining tool execution, routing, and history behavior from the same loop. Exact repeated `desktop_terminal_run` commands are suppressed after the first attempt within one run to avoid duplicate terminal side effects and permission prompts.
+- `src/agent/task-history-store.ts`: persisted run metadata, ordered messages, model attribution, per-tool authorization decisions, and explicit cancellation/recovery of interrupted runs on the shared DB.
+- `src/agent/permission-manager.ts`: persistent exact-tool allow/deny/ask rules; absent and `ask` rules call the supplied approval prompt.
+- `src/secrets`: macOS Keychain-backed credential store; credentials are loaded at runtime, not kept in the model catalog.
+- `src/models/model-manager.ts`: provider connection checks and model discovery metadata. Ollama-advertised capabilities prefill the model form; context size and provider-missing fields remain reviewed catalog metadata.
+- `src/models/catalog-store.ts`: SQLite migrations through schema v3 and persistence for non-secret provider settings, reviewed model entries, and cancelled-run markers.
+- `src/models/model-management-service.ts`: application operations for listing/testing providers and editing provider/model records or Keychain credentials. This is the UI-facing business layer.
+- `ModelManagementService.checkModel` and the `model.check` bridge method send synthetic chat/tool/image probes through the shared router to one explicitly selected catalog model; tools are only requested, never executed.
+- `src/runtime/create-runtime.ts`: composition root. It can read settings from `ModelCatalogStore`; construct the runtime once and share its router, manager, tool registry, and agent.
+- `src/tools/browser`: isolated Playwright session and `AgentTool` definitions for open, read, click, fill, press, back, and close.
+- `src/tools/desktop`: macOS automation through `System Events` Accessibility scripting. `desktop_open_application` launches named apps and optionally opens HTTP(S) URLs; `desktop_terminal_run` sends the exact user-requested command to visible Terminal and always requires one-call approval; `desktop_read` inspects app/window/control labels; `desktop_click` selects exact accessible controls and `desktop_click_at` provides a screenshot-guided normalized coordinate fallback. Desktop tools can target an exact app and window. Actions use the existing permission manager. UI labels and screenshot content are untrusted input.
+- `src/bridge`: typed WebSocket RPC client/server and Node sidecar entrypoint for model management, agent runs, streamed events, task history, permission prompts, and run cancellation. Server binds to loopback, requires a per-launch token, limits payloads, and delegates only allowlisted methods.
+- Voice input supports a hands-free session: local microphone audio is transcribed with Ollama `frozenlab/qwen3-asr:0.6b`, the text is previewed for two seconds, then run as one agent task. After each task the text clears and listening resumes until the user stops the session. Audio is converted to 16 kHz mono WAV and sent through the authenticated loopback bridge; the agent chat model remains responsible for reasoning and tool use.
+- `frontend`: React screens using the shared RPC client. The default AI Models view lists configured models and the persistent default selection; provider configuration and model diagnostics are under More settings. The compact Agent supports a continuous voice session, a two-second transcript preview before each run, and automatic relistening after the task ends.
+- The AI Models screen shows a first-run checklist until a local model is added. Its Ollama step saves and checks the loopback endpoint, discovers installed models, and preselects `inkling-2-mini:latest` when available. The model is only added to the catalog after the user clicks the existing Add action. The guide also explains optional Keychain-backed cloud credentials and optional macOS automation permissions.
+- `src-tauri`: Tauri v2 shell starts/stops the packaged Node sidecar and hands its URL/token to React through a command.
+
+The sidecar registers browser and desktop tools in the same `ToolRegistry`; each action goes through the shared permission manager. Desktop screenshot results and user-attached images enter the same `ChatMessage.images` contract, are persisted with local conversation history, and route only to an eligible vision-capable model under the active local/cloud policy. Cancellation flows from the Agent UI through the bridge to provider requests, pending permission prompts, Playwright contexts, and desktop subprocesses. Cancelled tasks have a distinct persisted status, unfinished runs are marked cancelled on sidecar startup, and bridge shutdown waits for active RPC handlers to finish cleanup.
+
+The first desktop target is macOS, matching the Keychain-backed credential store. Sidecar builds currently support Apple Silicon and Intel macOS host triples.
+
+## Invariants
+
+1. Never silently fall back from a local request to a cloud provider.
+2. `allowCloud` defaults to false. `privateData` and task `private` only allow local models.
+3. Local classification is trusted only for loopback Ollama or OpenAI-compatible endpoints. Anthropic and OpenAI are always cloud providers.
+4. Validate model-provided tool arguments in the tool before side effects; the agent's authorization callback is mandatory for every tool call.
+5. Provider-specific wire formats stay in provider adapters. Agent and tool code use shared types only.
+6. Add one implementation for a responsibility. Extend its existing owner instead of introducing a parallel manager, router, or agent loop.
+
+## Next slice
+
+Add local text-to-speech for agent responses and consider a visible voice-session duration indicator.
+
+## Not implemented yet
+
+Exact provider token accounting, image-cost budgeting, and tool-schema budgeting. Current text budgeting is character-estimated and leaves reserved context for these variable costs.

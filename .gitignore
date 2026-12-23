@@ -1,0 +1,12 @@
+node_modules/
+dist/
+frontend-dist/
+src-tauri/target/
+src-tauri/gen/schemas/
+src-tauri/binaries/
+.env
+.env.*
+!.env.example
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal

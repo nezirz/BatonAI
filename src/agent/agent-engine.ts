@@ -1,0 +1,141 @@
+import type { ChatMessage, ChatResponse, ChatChunk, TaskKind } from "../providers/base/types.js";
+import type { ModelRouter, ModelSelection, RoutingPolicy } from "../router/model-router.js";
+import { compactImageContext } from "../providers/base/image-context.js";
+import { isAgentToolImageResult, type ToolPermission, type ToolRegistry } from "./tool-registry.js";
+import type { TaskHistoryStore } from "./task-history-store.js";
+
+export interface AgentRunOptions {
+  messages: ChatMessage[];
+  task?: TaskKind;
+  privateData?: boolean;
+  allowCloud?: boolean;
+  preferredModelId?: string;
+  maxToolRounds?: number;
+  authorizeTool: ToolPermission;
+  signal?: AbortSignal;
+}
+
+export type AgentStreamEvent = { type: "text"; text: string } | { type: "round"; round: number };
+
+export class AgentEngine {
+  constructor(private readonly router: ModelRouter, private readonly tools: ToolRegistry, private readonly history?: TaskHistoryStore) {}
+
+  run(options: AgentRunOptions) { return this.execute(options); }
+
+  stream(options: AgentRunOptions, onEvent: (event: AgentStreamEvent) => void) { return this.execute(options, onEvent); }
+
+  private async execute(options: AgentRunOptions, onEvent?: (event: AgentStreamEvent) => void) {
+    const messages = [...options.messages];
+    const policy: RoutingPolicy = { task: options.task, privateData: options.privateData, allowCloud: options.allowCloud === true, preferredModelId: options.preferredModelId };
+    const maxRounds = options.maxToolRounds ?? 32;
+    const taskId = this.history?.start({ task: options.task, privateData: options.privateData, allowCloud: options.allowCloud }, messages);
+    const terminalCommandResults = new Map<string, unknown>();
+    try {
+      for (let round = 0; round <= maxRounds; round++) {
+        throwIfAborted(options.signal);
+        const contextMessages = compactImageContext(messages).messages;
+        const streamResult = onEvent ? await collectAgentResponse(
+          this.router.stream({ messages: contextMessages, tools: this.tools.definitions(), signal: options.signal }, policy),
+          onEvent
+        ) : undefined;
+        const { selection, response } = streamResult ?? await this.router.chat({ messages: contextMessages, tools: this.tools.definitions(), signal: options.signal }, policy);
+        if (taskId) this.history?.recordModel(taskId, selection.model.provider, selection.model.id);
+        const assistantMessage = { role: "assistant" as const, content: response.content, ...(response.toolCalls.length ? { toolCalls: response.toolCalls } : {}) };
+        messages.push(assistantMessage);
+        if (taskId) this.history?.appendMessage(taskId, assistantMessage);
+        if (!response.toolCalls.length) {
+          if (taskId) this.history?.complete(taskId);
+          return { response, messages, model: selection.model, ...(taskId ? { taskId } : {}) };
+        }
+        onEvent?.({ type: "round", round: round + 1 });
+        if (round === maxRounds) throw new Error(`Agent exceeded ${maxRounds} tool rounds`);
+        const imageMessages: ChatMessage[] = [];
+        for (const call of response.toolCalls) {
+          throwIfAborted(options.signal);
+          let result: unknown;
+          const terminalCommand = call.name === "desktop_terminal_run" && typeof call.arguments.command === "string" ? call.arguments.command.trim() : undefined;
+          if (terminalCommand !== undefined && terminalCommandResults.has(terminalCommand)) {
+            result = { duplicateSuppressed: true, message: "This exact Terminal command was already sent once during the current task. Do not send it again; inspect the existing Terminal result." };
+          } else {
+            const authorize: ToolPermission = async (toolName, input) => {
+              try {
+                const allowed = await options.authorizeTool(toolName, input);
+                if (taskId) this.history?.recordPermission(taskId, toolName, allowed);
+                return allowed;
+              } catch (error) {
+                if (taskId) this.history?.recordPermission(taskId, toolName, false);
+                throw error;
+              }
+            };
+            try { result = await this.tools.execute(call.name, call.arguments, authorize, options.signal); }
+            catch (error) { result = { error: error instanceof Error ? error.message : String(error) }; }
+            if (terminalCommand !== undefined) terminalCommandResults.set(terminalCommand, result);
+          }
+          const imageResult = isAgentToolImageResult(result) ? result : undefined;
+          const toolMessage = { role: "tool" as const, toolCallId: call.id, name: call.name, content: imageResult?.caption ?? serializeToolResult(result) };
+          messages.push(toolMessage);
+          if (taskId) this.history?.appendMessage(taskId, toolMessage);
+          if (imageResult) {
+            const imageMessage = { role: "user" as const, name: call.name, content: imageResult.caption, images: [{ mediaType: imageResult.mediaType, data: imageResult.data }] };
+            imageMessages.push(imageMessage);
+          }
+        }
+        for (const imageMessage of imageMessages) {
+          messages.push(imageMessage);
+          if (taskId) this.history?.appendMessage(taskId, imageMessage);
+        }
+      }
+      throw new Error("Agent stopped unexpectedly");
+    } catch (error) {
+      if (taskId) {
+        const reason = error instanceof Error ? error.message : String(error);
+        if (options.signal?.aborted) this.history?.cancel(taskId, reason);
+        else this.history?.fail(taskId, reason);
+      }
+      throw error;
+    }
+  }
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : new Error("Agent run cancelled");
+}
+
+async function collectAgentResponse(
+  stream: AsyncIterable<{ selection: ModelSelection; chunk: ChatChunk }>,
+  onEvent: (event: AgentStreamEvent) => void
+) {
+  let selection: ModelSelection | undefined;
+  let content = "";
+  let stopReason: string | undefined;
+  const toolParts = new Map<number, { id: string; name: string; arguments: string }>();
+  for await (const item of stream) {
+    selection = item.selection;
+    const chunk = item.chunk;
+    if (chunk.type === "text") { content += chunk.text; onEvent({ type: "text", text: chunk.text }); }
+    else if (chunk.type === "done") stopReason = chunk.stopReason;
+    else if (chunk.type === "tool-call-delta") {
+      const part = toolParts.get(chunk.index) ?? { id: "", name: "", arguments: "" };
+      if (chunk.id) part.id = chunk.id;
+      if (chunk.name) part.name += chunk.name;
+      if (chunk.argumentsDelta) part.arguments += chunk.argumentsDelta;
+      toolParts.set(chunk.index, part);
+    }
+  }
+  if (!selection) throw new Error("Provider stream ended without a response");
+  const toolCalls = [...toolParts.entries()].sort(([a], [b]) => a - b).map(([index, part]) => {
+    let args: Record<string, unknown> = {};
+    try { const parsed: unknown = JSON.parse(part.arguments || "{}"); if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) args = parsed as Record<string, unknown>; }
+    catch { throw new Error(`Provider returned invalid arguments for tool call ${index}`); }
+    if (!part.name) throw new Error(`Provider omitted the name for tool call ${index}`);
+    return { id: part.id || `stream-tool-${index}`, name: part.name, arguments: args };
+  });
+  const response: ChatResponse = { model: selection.model.id, content, toolCalls, ...(stopReason ? { stopReason } : {}) };
+  return { selection, response };
+}
+
+function serializeToolResult(result: unknown): string {
+  if (typeof result === "string") return result;
+  try { return JSON.stringify(result) ?? String(result); }
+  catch { return String(result); }
+}
