@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { readFile } from "node:fs/promises";
 import ts from "typescript";
 import { compactTextContext } from "../dist/providers/base/text-context.js";
+import { compactImageContext } from "../dist/providers/base/image-context.js";
 import { AgentApplicationService, recentAutomationContext } from "../dist/agent/agent-application-service.js";
 import { ModelManagementService } from "../dist/models/model-management-service.js";
 import { OllamaProvider } from "../dist/providers/ollama/ollama-provider.js";
@@ -159,6 +160,70 @@ test("interrupted tasks retain completed results and close unexecuted tool calls
   assert.equal(stored.find(message => message.toolCallId === "first").content, "completed first action");
   assert.match(stored.find(message => message.toolCallId === "second")?.content ?? "", /not executed|interrupted/i);
 });
+
+test("live automation sends only the newest desktop screenshot while preserving user attachments and local history", () => {
+  const image = data => ({ mediaType: "image/jpeg", data });
+  const messages = [
+    { role: "user", content: "reference image", images: [image("uploaded")] },
+    { role: "user", name: "desktop_screenshot", content: "before click", images: [image("old-screen")] },
+    { role: "user", name: "desktop_screenshot", content: "after click", images: [image("new-screen")] }
+  ];
+  const result = compactImageContext(messages);
+  assert.deepEqual(result.messages.flatMap(message => message.images?.map(item => item.data) ?? []), ["uploaded", "new-screen"]);
+  assert.equal(result.omittedImages, 1);
+  assert.equal(messages[1].images[0].data, "old-screen");
+  assert.equal(compactImageContext(messages, { maxDesktopScreenshots: 2 }).omittedImages, 0);
+  assert.throws(() => compactImageContext(messages, { maxDesktopScreenshots: -1 }), /maxDesktopScreenshots/);
+});
+
+test("desktop tool follow-ups disable hidden reasoning and finish without an extra model round", async () => {
+  const requests = [];
+  const selection = { model: { id: "local", provider: "ollama" } };
+  const history = { start: () => "quick-task", recordModel() {}, appendMessage() {}, recordPermission() {}, complete() {} };
+  const router = { chat: async request => {
+    requests.push(request);
+    return { selection, response: requests.length === 1
+      ? { model: "local", content: "", toolCalls: [{ id: "inspect", name: "desktop_browser_read", arguments: {} }] }
+      : { model: "local", content: "Done.", toolCalls: [] } };
+  } };
+  const tools = { definitions: () => [], execute: async () => ({ media: [{ paused: false, readyState: 4 }] }) };
+  const result = await new AgentEngine(router, tools, history).run({ messages: [{ role: "user", content: "Is the video playing?" }], authorizeTool: async () => true });
+  assert.equal(requests[1].reasoning, "disabled");
+  assert.equal(result.response.content, "Done.");
+  assert.equal(requests.length, 2);
+});
+
+for (const [command, verificationOnly] of [["Click on Song Queen Bohemian Rhapsody", true], ["Click the first video.", true], ["Click the video and then open another tab", false], ["Click one video, click another video", false], ["Click both videos", false], ["Click the login button", false]]) for (const mode of ["run", "stream"]) {
+  test(`${mode}: post-click verification is bounded without cutting off compound tasks: ${command}`, async () => {
+    const requests = [];
+    const selection = { model: { id: "local", provider: "ollama" } };
+    const router = { chat: async request => {
+      requests.push(request);
+      const tool = requests.length === 1 ? "desktop_click_at" : requests.length === 2 ? "desktop_screenshot" : requests.length === 3 && mode === "stream" && command.endsWith(".") ? "desktop_click_at" : undefined;
+      return { selection, response: { model: "local", content: tool ? "" : "Done.", toolCalls: tool ? [{ id: String(requests.length), name: tool, arguments: {} }] : [] } };
+    } };
+    const tools = { definitions: () => [{ name: "desktop_click_at", description: "click", inputSchema: {} }], execute: async name => name === "desktop_screenshot"
+      ? { type: "agent-image-result", caption: "fresh verification screenshot", mediaType: "image/jpeg", data: "new-screen" } : "Mouse click dispatched" };
+    router.stream = async function* (request) {
+      const { response } = await router.chat(request);
+      if (response.content) yield { selection, chunk: { type: "text", text: response.content } };
+      for (const call of response.toolCalls) yield { selection, chunk: { type: "tool-call-delta", index: 0, id: call.id, name: call.name, argumentsDelta: "{}" } };
+      yield { selection, chunk: { type: "done" } };
+    };
+    const result = await new AgentEngine(router, tools)[mode]({ messages: [{ role: "user", content: command }], authorizeTool: async () => true }, () => {});
+    assert.equal(requests.length, 3);
+    if (mode === "stream" && command.endsWith(".")) assert.match(result.response.content, /could not verify/);
+    if (verificationOnly) {
+      assert.equal(requests[2].maxTokens, 96);
+      assert.equal(requests[2].tools, undefined);
+      assert.equal(requests[2].reasoning, "disabled");
+      assert.match(requests[2].messages.at(-1).content, /Verify only/);
+    } else {
+      assert.equal(requests[2].maxTokens, undefined);
+      assert.equal(requests[2].tools.length, 1);
+    }
+  });
+}
 
 const localModel = { id: "local-chat", provider: "ollama", local: true, capabilities: { tools: true, vision: false, streaming: true } };
 const cloudModel = { ...localModel, id: "cloud-chat", provider: "openai", local: false };

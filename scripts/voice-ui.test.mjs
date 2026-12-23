@@ -9,6 +9,14 @@ const executablePath = process.env.BATONAI_CHROMIUM_EXECUTABLE ?? "/Applications
 
 const html = '<!doctype html><html><body style="margin:0"><div id="root"></div><script type="module">__HARNESS__</script></body></html>';
 
+const modelsHarness = `
+import React from 'react';
+import { createRoot } from 'react-dom/client';
+import { App } from '/src/App.tsx';
+import '/src/styles.css';
+createRoot(document.getElementById('root')).render(React.createElement(App));
+`;
+
 const harness = `
 import React, { useState } from 'react';
 import { createRoot } from 'react-dom/client';
@@ -20,6 +28,10 @@ window.saved = [];
 const histories = new Map();
 const client = {
   async request(method, params) {
+    if (method === 'task.list' && window.holdRefresh) {
+      window.refreshPending = true;
+      return new Promise(resolve => { window.releaseRefresh = () => { window.refreshPending = false; resolve([]); }; });
+    }
     if (method === 'task.list' || method === 'permission.rules') return [];
     if (method === 'task.get') return histories.get(params.id);
     if (method === 'voice.suggest') return { suggestion: 'Open Brave and search for Odlučila tetka', question: 'Is this the song you meant?' };
@@ -34,6 +46,7 @@ const client = {
     window.requests.push(structuredClone(params));
     const taskId = 'task-' + window.requests.length;
     onEvent({ type: 'task', taskId });
+    if (window.holdAgent) await new Promise(resolve => { window.releaseAgent = resolve; });
     const messages = [...params.messages,
       { role: 'assistant', content: '', toolCalls: [{ id: taskId, name: 'desktop_open_application', arguments: { application: 'Brave Browser' } }] },
       { role: 'tool', name: 'desktop_open_application', toolCallId: taskId, content: 'Opened Brave Browser' },
@@ -58,6 +71,77 @@ function Harness() {
 }
 createRoot(document.getElementById('root')).render(React.createElement(Harness));
 `;
+
+test("OpenRouter free preset requires explicit saves and uses cloud-only catalog settings", { skip: !existsSync(executablePath), timeout: 30000 }, async t => {
+  const server = await createServer({
+    configFile: false, root: fileURLToPath(new URL("../frontend", import.meta.url)), logLevel: "error",
+    server: { host: "127.0.0.1", port: 0 }, optimizeDeps: { include: ["react", "react-dom/client"] },
+    plugins: [{ name: "models-test-page", configureServer(vite) {
+      vite.middlewares.use("/__models_test", async (req, res, next) => {
+        if (req.url?.includes("html-proxy")) { next(); return; }
+        res.setHeader("content-type", "text/html");
+        res.end(await vite.transformIndexHtml("/__models_test", html.replace("__HARNESS__", modelsHarness)));
+      });
+    } }]
+  });
+  await server.listen();
+  t.after(() => server.close());
+  const browser = await chromium.launch({ executablePath, headless: true });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  page.setDefaultTimeout(5000);
+  const errors = [];
+  page.on("pageerror", error => errors.push(error.message));
+  await page.route("**/*management-bridge-client*", route => route.fulfill({ contentType: "application/javascript", body: `
+    window.rpcCalls = [];
+    const providers = [{ kind: 'compatible', baseUrl: 'http://127.0.0.1:1234/v1' }];
+    const models = [];
+    export class ModelManagementBridgeClient {
+      static async connect() { return new ModelManagementBridgeClient(); }
+      onPermissionRequest() { return () => {}; }
+      onPermissionCancelled() { return () => {}; }
+      close() {}
+      async request(method, params) {
+        window.rpcCalls.push({ method, params });
+        if (method === 'snapshot.get') return { models: [...models], providers: [] };
+        if (method === 'provider.list') return [...providers];
+        if (method === 'provider.save') { providers.splice(0, providers.length, params); return; }
+        if (method === 'credential.save') return;
+        if (method === 'provider.check') return { provider: 'compatible', status: 'connected', availableModelIds: ['paid/model'] };
+        if (method === 'model.save') { models.push(params); return; }
+        throw new Error('Unexpected RPC: ' + method);
+      }
+    }
+  ` }));
+  await page.route("**/*@tauri-apps_api_core*", route => route.fulfill({ contentType: "application/javascript", body: "export async function invoke() { return { url: 'ws://test', token: 'test' }; }" }));
+  await page.route("**/*@tauri-apps_api_window*", route => route.fulfill({ contentType: "application/javascript", body: "export class LogicalPosition {} export class LogicalSize {} export async function currentMonitor() { return null; } export function getCurrentWindow() { return new Proxy({}, { get: () => async () => {} }); }" }));
+  await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/__models_test`);
+  await page.getByRole("button", { name: "Try OpenRouter free", exact: true }).click();
+  assert.equal(await page.locator("#provider-connection input").first().inputValue(), "https://openrouter.ai/api/v1");
+  assert.equal(await page.locator("#model-catalog-form input[list]").inputValue(), "openrouter/free");
+  assert.equal(await page.getByRole("checkbox", { name: "Local endpoint" }).isChecked(), false);
+  for (const name of ["Vision", "Tool calling", "Streaming"]) assert.equal(await page.locator("label.capability").filter({ hasText: name }).locator("input").isChecked(), true);
+  await page.getByText("Saving replaces the existing OpenAI-compatible endpoint", { exact: false }).waitFor();
+  assert.equal(await page.evaluate(() => window.rpcCalls.filter(call => /save|check/.test(call.method)).length), 0);
+  await page.locator('input[type="password"]').fill("synthetic-test-key");
+  await page.getByRole("button", { name: "Save settings", exact: true }).click();
+  await page.locator(".advanced-model-controls").getByText("OpenAI compatible settings saved.", { exact: false }).waitFor();
+  assert.equal(await page.locator('input[type="password"]').inputValue(), "");
+  await page.getByRole("button", { name: "Test connection", exact: true }).click();
+  await page.locator(".advanced-model-controls").getByText("Found 1 model(s).", { exact: false }).waitFor();
+  assert.equal(await page.locator("#model-catalog-form input[list]").inputValue(), "openrouter/free");
+  await page.getByRole("button", { name: "Add to model catalog", exact: false }).click();
+  await page.locator(".advanced-model-controls").getByText("Added openrouter/free to the model catalog.", { exact: false }).waitFor();
+  const calls = await page.evaluate(() => window.rpcCalls);
+  assert.deepEqual(calls.find(call => call.method === "provider.save").params, { kind: "compatible", baseUrl: "https://openrouter.ai/api/v1" });
+  assert.deepEqual(calls.find(call => call.method === "credential.save").params, { provider: "compatible", value: "synthetic-test-key" });
+  const model = calls.find(call => call.method === "model.save").params;
+  assert.equal(model.id, "openrouter/free");
+  assert.equal(model.provider, "compatible");
+  assert.equal(model.local, false);
+  assert.deepEqual(model.capabilities, { vision: true, tools: true, streaming: true, contextWindow: undefined });
+  assert.deepEqual(errors, []);
+});
 
 test("voice review, correction, execution, and follow-up context work in the React UI", { skip: !existsSync(executablePath), timeout: 45000 }, async t => {
   const root = fileURLToPath(new URL("../frontend", import.meta.url));
@@ -142,5 +226,16 @@ test("voice review, correction, execution, and follow-up context work in the Rea
   assert.ok(await page.evaluate(() => window.saved.some(message => message.role === 'tool' && message.toolCallId === 'task-4')));
   assert.ok(await page.evaluate(() => window.requests[3].messages.some(message => message.content === 'corrected command')));
   assert.ok(await page.evaluate(() => window.compactHeight >= 116));
+  await speak("click the first video");
+  await reviewed();
+  await page.evaluate(() => { window.holdRefresh = true; window.holdAgent = true; });
+  await speak("yes");
+  await page.waitForFunction(() => typeof window.releaseAgent === 'function');
+  assert.equal(await page.getByRole("textbox", { name: "Command for BatonAI" }).inputValue(), "Working…");
+  assert.equal(await page.evaluate(() => window.captureOn), false);
+  await page.evaluate(() => { window.holdAgent = false; window.releaseAgent(); });
+  await page.waitForFunction(() => window.refreshPending && window.captureOn, undefined, { timeout: 3000 });
+  assert.notEqual(await page.getByRole("textbox", { name: "Command for BatonAI" }).inputValue(), "Working…");
+  await page.evaluate(() => { window.holdRefresh = false; window.releaseRefresh(); });
   assert.deepEqual(errors, []);
 });

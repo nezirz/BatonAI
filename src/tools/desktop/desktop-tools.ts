@@ -32,7 +32,7 @@ export function createDesktopTools(session: DesktopSession): AgentTool[] {
     },
     {
       name: "desktop_browser_read",
-      description: "Read the actual active page in the selected visible Brave/Chrome/Edge window, not a separate browser. Returns URL, page text, and control references with accessible labels and placeholders, including Search fields. Use before desktop_browser_fill or desktop_browser_click. Requires the browser's existing Apple Events JavaScript permission; never enable it automatically. If unavailable, use desktop_read and desktop_fill or a screenshot.",
+      description: "Read the actual active page in the selected visible Safari/Brave/Chrome/Edge window, not a separate browser. Returns URL, page text, media playback state, and visible control references with labels, placeholders, link destinations, page-viewport rectangles (not desktop screenshot coordinates), and visual order. For 'first video', choose the first visible video-result link in that list, not a navigation/channel/filter link. Use before desktop_browser_fill or desktop_browser_click. Requires the browser's existing Apple Events JavaScript permission; never enable it automatically. If unavailable, use desktop_read and desktop_fill or a screenshot.",
       inputSchema: { type: "object", properties: { application: { type: "string" }, window: { type: "string", description: "Exact observed window title; omit to resolve the main non-floating window" } }, additionalProperties: false },
       prepare: (input, signal) => session.prepare(optionalString(input.application, "application"), optionalString(input.window, "window"), signal),
       execute: (_input, signal) => session.readBrowser(signal)
@@ -46,7 +46,7 @@ export function createDesktopTools(session: DesktopSession): AgentTool[] {
     },
     {
       name: "desktop_browser_click",
-      description: "Click a control by its fresh reference from desktop_browser_read in the user's visible browser. Rejects changed page/window/control observations. Dispatches once; read the page afterwards to verify navigation or search results. This can submit forms and requires normal tool permission.",
+      description: "Click a control by its fresh reference from desktop_browser_read in the user's visible browser. Rejects changed document/tab/window/control/layout observations. Use the observed href and visualOrder to choose the requested result. Dispatches once; read the page afterwards to verify navigation and playback, not just that a click was sent. This can submit forms and requires normal tool permission.",
       inputSchema: { type: "object", properties: { ref: { type: "string", pattern: "^b[0-9]+:c[0-9]+$" }, application: { type: "string" }, window: { type: "string" } }, required: ["ref"], additionalProperties: false },
       prepare: (input, signal) => session.prepareBrowserControl(requiredString(input.ref, "ref"), optionalString(input.application, "application"), optionalString(input.window, "window"), signal),
       execute: (input, signal) => session.browserControl("click", requiredString(input.ref, "ref"), undefined, signal)

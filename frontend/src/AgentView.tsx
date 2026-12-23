@@ -110,7 +110,7 @@ export function AgentView({ client, models, preferredModelId, onPreferredModelCh
       setAttachedImages([]);
       setStreamingText("");
       setCurrentTaskId(result.taskId ?? "");
-      await refresh();
+      void refresh();
     } catch (reason) {
       if (runTaskId) {
         try {
@@ -120,7 +120,7 @@ export function AgentView({ client, models, preferredModelId, onPreferredModelCh
       }
       setConversation([...conversation.current, { role: "assistant", content: "The task was interrupted. Some earlier actions may already have completed; inspect the current app before continuing and do not repeat completed actions automatically." }]);
       if (controller.signal.aborted) {
-        setStreamingText(""); setLocalError(""); await refresh();
+        setStreamingText(""); setLocalError(""); void refresh();
         return;
       }
       const message = reason instanceof Error ? reason.message : String(reason);

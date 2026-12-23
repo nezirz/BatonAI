@@ -13,8 +13,15 @@ const html = `<!doctype html><title>Search fixture</title>
 <form id="search-form"><input id="song" placeholder="Search"><button aria-label="Search">Go</button></form>
 <input style="display:none" placeholder="Search"><input type="password" aria-label="Secret">
 <input aria-label="Read only" readonly><input aria-labelledby="field-label"><label id="field-label">Artist</label>
-<p id="result"></p><script>
-window.inputEvents = 0; window.changeEvents = 0; window.submissions = 0;
+<p id="result"></p>
+<a href="/channel">Channel</a>
+<section style="display:flex;flex-direction:column">
+  <a href="/watch?v=second" style="order:2">Second video</a>
+  <a href="/watch?v=first" style="order:1">First video</a>
+</section>
+<video width="160" height="90"></video><script>
+window.inputEvents = 0; window.changeEvents = 0; window.submissions = 0; window.videoClicks = [];
+document.querySelectorAll('a').forEach(link => link.addEventListener('click', event => { event.preventDefault(); window.videoClicks.push(link.href); }));
 document.getElementById('song').addEventListener('input', () => window.inputEvents++);
 document.getElementById('song').addEventListener('change', () => window.changeEvents++);
 document.getElementById('search-form').addEventListener('submit', event => {
@@ -32,23 +39,24 @@ test("visible-browser control actions work on real HTML without touching the use
   t.after(() => browser.close());
   const page = await browser.newPage();
   const origin = `http://127.0.0.1:${server.address().port}`;
-  const fixture = async () => {
+  const fixture = async (application = "Brave") => {
     await page.goto(origin);
+    const windowTitle = application === "Safari" ? "Search fixture" : "Search fixture - Brave";
     const calls = [];
     const session = new DesktopSession(async (_command, args) => {
       calls.push(args);
-      assert.match(args[1], /execute browserTab javascript/);
+      assert.match(args[1], application === "Safari" ? /do JavaScript/ : /execute browserTab javascript/);
       assert.match(args[1], /browser window or tab changed/);
-      assert.equal(args.at(-2), "Search fixture - Brave");
+      assert.equal(args.at(-2), windowTitle);
       assert.ok(args.at(-1) === "" || args.at(-1) === "123");
       const javascript = args[3];
       const result = await page.evaluate(javascript);
       return { stdout: `123\n${result}`, stderr: "" };
     });
-    session.runScript = async args => args[0] === "exists" ? args[1] : args[2] || "Search fixture - Brave";
+    session.runScript = async args => args[0] === "exists" ? args[1] : args[2] || windowTitle;
     const registry = new ToolRegistry();
     for (const tool of createDesktopTools(session)) registry.register(tool);
-    const run = (name, input = {}, authorize = async () => true) => registry.execute(name, { application: "Brave", ...input }, authorize);
+    const run = (name, input = {}, authorize = async () => true) => registry.execute(name, { application, ...input }, authorize);
     return { session, run, calls };
   };
 
@@ -78,6 +86,40 @@ test("visible-browser control actions work on real HTML without touching the use
     assert.deepEqual(await page.evaluate(() => [window.inputEvents, window.changeEvents, window.submissions]), [1, 1, 1]);
     await assert.rejects(run("desktop_browser_click", { ref: button.ref }), /Stale browser reference/);
     assert.equal(await page.evaluate(() => window.submissions), 1);
+  });
+
+  for (const application of ["Brave", "Safari"]) await t.test(`${application} exposes video destinations in visual order and clicks the first result once`, async () => {
+    const { run } = await fixture(application);
+    const observation = await run("desktop_browser_read");
+    const videos = observation.controls.filter(control => control.href?.includes("/watch?"));
+    assert.deepEqual(videos.map(control => control.name), ["First video", "Second video"]);
+    assert.ok(videos[0].rect.y < videos[1].rect.y);
+    assert.ok(videos[0].visualOrder < videos[1].visualOrder);
+    assert.equal(observation.media[0].paused, true);
+    await run("desktop_browser_click", { ref: videos[0].ref }, async (_name, input) => {
+      assert.equal(input.control.href, `${origin}/watch?v=first`);
+      return true;
+    });
+    assert.deepEqual(await page.evaluate(() => window.videoClicks), [`${origin}/watch?v=first`]);
+    await assert.rejects(run("desktop_browser_click", { ref: videos[0].ref }), /Stale browser reference/);
+  });
+
+  await t.test("layout changes invalidate a positional result reference before clicking", async () => {
+    const { run } = await fixture();
+    const observation = await run("desktop_browser_read");
+    const first = observation.controls.find(control => control.name === "First video");
+    await page.locator('a[href="/watch?v=first"]').evaluate(element => { element.style.order = "3"; });
+    await assert.rejects(run("desktop_browser_click", { ref: first.ref }), /control changed/);
+    assert.deepEqual(await page.evaluate(() => window.videoClicks), []);
+  });
+
+  await t.test("reloading the same URL invalidates references even with the same window and tab index", async () => {
+    const { run } = await fixture("Safari");
+    const observation = await run("desktop_browser_read");
+    const first = observation.controls.find(control => control.name === "First video");
+    await page.reload();
+    await assert.rejects(run("desktop_browser_click", { ref: first.ref }), /document or tab changed/);
+    assert.deepEqual(await page.evaluate(() => window.videoClicks), []);
   });
 
   await t.test("an existing search term can be cleared and verified without submission", async () => {

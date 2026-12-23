@@ -151,6 +151,19 @@ export function App() {
     setLocal(kind === "ollama" || (kind === "compatible" && isLoopback(saved?.baseUrl ?? choice.defaultUrl)));
   };
 
+  const prepareOpenRouter = () => {
+    setSelectedProvider("compatible");
+    setBaseUrl("https://openrouter.ai/api/v1");
+    setApiKey("");
+    setModelId("openrouter/free");
+    setContextWindow("");
+    setCapabilities({ vision: true, tools: true, streaming: true });
+    setLocal(false);
+    setError("");
+    setNotice("OpenRouter free preset selected. Enter your API key, save settings, then add the model. Nothing has been saved yet.");
+    setShowAdvancedSettings(true);
+  };
+
   const selectCatalogModel = (id: string) => {
     setModelId(id);
     const discovered = providerStates.get(selectedProvider)?.availableModels?.find(model => model.id === id);
@@ -182,7 +195,7 @@ export function App() {
       setDiscoveries(current => ({ ...current, [kind]: result.availableModelIds }));
       setSelectedProvider(kind);
       if (result.availableModelIds[0]) {
-        const id = result.availableModelIds[0];
+        const id = modelId || result.availableModelIds[0];
         setModelId(id);
         const discovered = result.availableModels?.find(model => model.id === id);
         if (discovered) {
@@ -306,6 +319,7 @@ export function App() {
             <label className="simple-selection-label" htmlFor="preferred-model">Default model</label><select id="preferred-model" className="text-input simple-model-select" value={preferredModelId} onChange={event => chooseModel(event.target.value)}><option value="">Automatic selection</option>{snapshot.models.map(model => <option value={`${model.provider}:${model.id}`} key={`${model.provider}:${model.id}`}>{model.displayName ?? model.id} · {providerChoices.find(choice => choice.kind === model.provider)?.label}</option>)}</select>
             <div className="simple-config-list">{snapshot.models.map(model => <div className="simple-config-row" key={`${model.provider}:${model.id}`}><span className="simple-model-dot" /><div className="simple-config-name"><strong>{model.displayName ?? model.id}</strong><small>{providerChoices.find(choice => choice.kind === model.provider)?.label} · {model.local ? "Local" : "Cloud"}</small></div><span className="simple-config-capabilities">{model.capabilities.tools ? "Tools" : "Chat"}{model.capabilities.vision ? " · Vision" : ""}</span><button className="icon-button" title={`Remove ${model.id}`} onClick={() => void removeModel(model.provider, model.id)} disabled={busy}>×</button></div>)}</div>
           </section>}
+          <button className="secondary-button" onClick={prepareOpenRouter} disabled={!client || busy}>Try OpenRouter free</button>
         </section>
         <div className="advanced-model-controls">
           <button className="simple-back-button" onClick={() => setShowAdvancedSettings(false)}>← Basic model view</button>
@@ -329,6 +343,13 @@ export function App() {
           </div>
           <div className="setup-footnote"><strong>Desktop automation is optional.</strong> On macOS, grant Accessibility, Automation, and Screen Recording permissions in System Settings when you first use desktop tools. Browser and chat features do not need those permissions. Optional cloud provider keys can be added below and are stored in Keychain.</div>
         </section>}
+
+        <section className="panel">
+          <div className="panel-heading"><div><div className="eyebrow">OPTIONAL CLOUD TEST</div><h2>OpenRouter free models</h2></div><button className="secondary-button" onClick={prepareOpenRouter} disabled={!client || busy}>Try OpenRouter free</button></div>
+          <p className="capability-note">Use openrouter/free to try available free models with chat, tools, and vision. Availability and rate limits vary. Your prompts and any included images are sent to OpenRouter and its selected provider only when you allow cloud use for a task; model checks send synthetic samples.</p>
+          <p className="field-help">Create a key at <a href="https://openrouter.ai/settings/keys" target="_blank" rel="noreferrer">OpenRouter API keys</a>. The preset only fills the forms below. Save settings, add the model, then run its check. It does not change your default model or enable cloud use.</p>
+          {providerSettings.has("compatible") && <p className="capability-note">Saving replaces the existing OpenAI-compatible endpoint and, if entered, its Keychain key. Existing compatible models share this connection; do not save over a connection you still need.</p>}
+        </section>
 
         <section className="provider-grid" aria-label="Providers">
           {providerChoices.map(choice => {

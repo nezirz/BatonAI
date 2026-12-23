@@ -30,16 +30,28 @@ export class AgentEngine {
     const maxRounds = options.maxToolRounds ?? 32;
     const taskId = this.history?.start({ task: options.task, privateData: options.privateData, allowCloud: options.allowCloud }, messages);
     const terminalCommandResults = new Map<string, unknown>();
+    let automation = false;
+    const command = (messages.filter(message => message.role === "user" && !message.name).at(-1)?.content ?? "").trim().replace(/[.!?]+$/, "");
+    const clickTarget = command.replace(/^(?:please\s+)?(?:click|tap)\b/i, "");
+    const singleClickTask = command.length <= 200 && clickTarget !== command && /\b(?:song|video|track)\b/i.test(clickTarget) && !/\b(?:and|or|then|after|before|next|also|until|while|wait|search|type|fill|open|play|run|delete|remove|repeat|twice|double|click|tap|select|press|scroll|close|launch|switch|navigate|each|both|every|all|multiple|plus|followed|times|videos|buttons|links|items|results|songs)\b|[.,;:\n&+/]/i.test(clickTarget);
+    let clicks = 0;
+    let verificationOnly = false;
     try {
       if (taskId) onEvent?.({ type: "task", taskId });
       for (let round = 0; round <= maxRounds; round++) {
         throwIfAborted(options.signal);
         const contextMessages = compactImageContext(messages).messages;
-        const streamResult = onEvent ? await collectAgentResponse(
-          this.router.stream({ messages: contextMessages, tools: this.tools.definitions(), signal: options.signal }, policy),
-          onEvent
-        ) : undefined;
-        const { selection, response } = streamResult ?? await this.router.chat({ messages: contextMessages, tools: this.tools.definitions(), signal: options.signal }, policy);
+        const request = {
+          messages: verificationOnly ? [...contextMessages, { role: "system" as const, content: "Verify only the one requested click using the latest screenshot. Do not take more actions. Reply in one short English sentence, at most 12 words. Confirm navigation or playback only if the screenshot provides evidence; otherwise say you could not verify it. No descriptions, recommendations, or follow-up questions." }] : contextMessages,
+          ...(verificationOnly ? { maxTokens: 96 } : { tools: this.tools.definitions() }), signal: options.signal,
+          ...(verificationOnly || automation && options.task !== "coding" && options.task !== "planning" ? { reasoning: "disabled" as const } : {})
+        };
+        const streamResult = onEvent ? await collectAgentResponse(this.router.stream(request, policy), onEvent) : undefined;
+        const received = streamResult ?? await this.router.chat(request, policy);
+        const { selection } = received;
+        const response = verificationOnly && (received.response.toolCalls.length || ["length", "max_tokens"].includes(received.response.stopReason ?? ""))
+          ? { ...received.response, content: "The click was sent, but I could not verify the result.", toolCalls: [] }
+          : received.response;
         if (taskId) this.history?.recordModel(taskId, selection.model.provider, selection.model.id);
         const assistantMessage = { role: "assistant" as const, content: response.content, ...(response.toolCalls.length ? { toolCalls: response.toolCalls } : {}) };
         messages.push(assistantMessage);
@@ -53,6 +65,7 @@ export class AgentEngine {
         const imageMessages: ChatMessage[] = [];
         for (const call of response.toolCalls) {
           throwIfAborted(options.signal);
+          if (call.name.startsWith("desktop_") || call.name.startsWith("browser_")) automation = true;
           let result: unknown;
           const terminalCommand = call.name === "desktop_terminal_run" && typeof call.arguments.command === "string" ? call.arguments.command.trim() : undefined;
           if (terminalCommand !== undefined && terminalCommandResults.has(terminalCommand)) {
@@ -73,6 +86,11 @@ export class AgentEngine {
             if (terminalCommand !== undefined) terminalCommandResults.set(terminalCommand, result);
           }
           const imageResult = isAgentToolImageResult(result) ? result : undefined;
+          if (["desktop_click_at", "desktop_click", "desktop_browser_click", "browser_click"].includes(call.name)) {
+            if (!(result && typeof result === "object" && "error" in result)) clicks++;
+            verificationOnly = false;
+          } else if (singleClickTask && clicks === 1 && call.name === "desktop_screenshot" && imageResult) verificationOnly = true;
+          else if (!["desktop_read", "desktop_browser_read", "desktop_screenshot", "browser_read"].includes(call.name)) verificationOnly = false;
           const toolMessage = { role: "tool" as const, toolCallId: call.id, name: call.name, content: imageResult?.caption ?? serializeToolResult(result) };
           messages.push(toolMessage);
           if (taskId) this.history?.appendMessage(taskId, toolMessage);

@@ -18,6 +18,37 @@ const ollamaStream = async text => {
   return Array.fromAsync(provider.stream({ model: "test", messages: [] }));
 };
 
+test("OpenRouter free uses the compatible wire format and requires cloud permission", async () => {
+  const { OpenAICompatibleProvider } = await import("../dist/providers/openai/openai-provider.js");
+  const { ModelRouter } = await import("../dist/router/model-router.js");
+  const provider = new OpenAICompatibleProvider({ baseUrl: "https://openrouter.ai/api/v1", apiKey: "synthetic-test-key" });
+  const calls = [];
+  provider.fetch = async (url, options) => {
+    const body = JSON.parse(options.body);
+    calls.push({ url, options, body });
+    if (body.stream) return new Response('data: {"choices":[{"delta":{"content":"Hello"}}]}\n\ndata: [DONE]\n\n');
+    return Response.json({ model: "selected/free-model", choices: [{ message: { content: "", tool_calls: [{ id: "call-1", type: "function", function: { name: "sample", arguments: '{"value":"ok"}' } }] }, finish_reason: "tool_calls" }] });
+  };
+  const router = new ModelRouter([{ id: "openrouter/free", provider: "compatible", local: false, capabilities: { tools: true, vision: true, streaming: true } }]).register(provider);
+  const request = { messages: [{ role: "user", content: "Describe this sample", images: [{ mediaType: "image/png", data: "c2FtcGxl" }] }], tools: [{ name: "sample", description: "Synthetic probe", inputSchema: { type: "object" } }], maxTokens: 64 };
+  await assert.rejects(router.chat(request, { allowCloud: false }), /No eligible/);
+  await assert.rejects(router.chat(request, { allowCloud: true, privateData: true }), /No eligible/);
+  await assert.rejects(router.chat(request, { allowCloud: true, task: "private" }), /No eligible/);
+  assert.equal(calls.length, 0);
+  const result = await router.chat(request, { allowCloud: true });
+  assert.deepEqual(result.response.toolCalls, [{ id: "call-1", name: "sample", arguments: { value: "ok" } }]);
+  assert.equal(calls[0].url, "https://openrouter.ai/api/v1/chat/completions");
+  assert.equal(calls[0].options.headers.authorization, "Bearer synthetic-test-key");
+  assert.equal(calls[0].body.model, "openrouter/free");
+  assert.equal(calls[0].body.messages[0].content[1].image_url.url, "data:image/png;base64,c2FtcGxl");
+  assert.equal(calls[0].body.tools[0].function.name, "sample");
+  assert.equal(calls[0].body.max_tokens, 64);
+  const chunks = await Array.fromAsync(router.stream(request, { allowCloud: true }));
+  assert.ok(chunks.some(({ chunk }) => chunk.type === "text" && chunk.text === "Hello"));
+  assert.ok(chunks.some(({ chunk }) => chunk.type === "done"));
+  assert.equal(calls[1].body.stream, true);
+});
+
 test("Ollama calls in separate stream records have distinct indices", async () => {
   const chunks = await ollamaStream([
     { message: { tool_calls: [{ function: { name: "desktop_read", arguments: { application: "Safari" } } }] } },

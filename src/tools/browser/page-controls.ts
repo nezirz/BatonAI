@@ -6,12 +6,17 @@ export interface PageControl {
   value?: string;
   enabled: boolean;
   fingerprint: string;
+  href?: string;
+  rect: { x: number; y: number; width: number; height: number };
+  visualOrder?: number;
 }
 
 export interface PageObservation {
   url: string;
   title: string;
   text: string;
+  documentId: number;
+  media: Array<{ paused: boolean; ended: boolean; currentTime: number; readyState: number }>;
   controls: PageControl[];
 }
 
@@ -35,11 +40,19 @@ export const PAGE_CONTROL_SCRIPT = String.raw`function(request) {
     const name = element.getAttribute('aria-label') || labelledBy || label || placeholder || element.getAttribute('title') || (['button', 'link'].includes(role) ? (element.innerText || '').trim() : '') || element.getAttribute('name') || '';
     const value = 'value' in element ? String(element.value) : element.isContentEditable ? element.textContent || '' : undefined;
     const enabled = !element.disabled && element.getAttribute('aria-disabled') !== 'true';
-    const fingerprint = JSON.stringify([tag, element.id, element.getAttribute('name'), type, role, name, placeholder, element.getAttribute('href'), value === undefined ? null : value.length <= 2000 ? value : ['long-value', value.length]]);
-    return { index, role, name: name.slice(0, 200), placeholder: placeholder.slice(0, 200), ...(value !== undefined ? { value: value.slice(0, 2000) } : {}), enabled, fingerprint };
+    const bounds = element.getBoundingClientRect();
+    const rect = { x: Math.round(bounds.x), y: Math.round(bounds.y), width: Math.round(bounds.width), height: Math.round(bounds.height) };
+    const href = tag === 'a' ? element.href : undefined;
+    const fingerprint = JSON.stringify([tag, element.id, element.getAttribute('name'), type, role, name, placeholder, href, rect, value === undefined ? null : value.length <= 2000 ? value : ['long-value', value.length]]);
+    return { index, role, name: name.slice(0, 200), placeholder: placeholder.slice(0, 200), ...(value !== undefined ? { value: value.slice(0, 2000) } : {}), ...(href ? { href } : {}), rect, enabled, fingerprint };
   };
-  if (request.action === 'read') return { url: location.href, title: document.title, text: (document.body?.innerText || '').slice(0, 12000), controls: elements.map(describe) };
+  if (request.action === 'read') {
+    const controls = elements.map(describe).sort((left, right) => left.rect.y - right.rect.y || left.rect.x - right.rect.x || left.index - right.index).map((control, index) => ({ ...control, visualOrder: index + 1 }));
+    const media = Array.from(document.querySelectorAll('video,audio')).filter(visible).slice(0, 5).map(element => ({ paused: element.paused, ended: element.ended, currentTime: element.currentTime, readyState: element.readyState }));
+    return { url: location.href, title: document.title, documentId: performance.timeOrigin, text: (document.body?.innerText || '').slice(0, 12000), controls, media };
+  }
   if (location.href !== request.url) throw new Error('The page changed. Read browser controls again before acting.');
+  if (performance.timeOrigin !== request.documentId) throw new Error('The document or tab changed. Read browser controls again before acting.');
   const element = elements[request.index];
   if (!element || describe(element, request.index).fingerprint !== request.fingerprint) throw new Error('The control changed. Read browser controls again before acting.');
   const control = describe(element, request.index);
