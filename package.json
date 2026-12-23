@@ -22,7 +22,8 @@
     "ui:build": "tsc -p frontend/tsconfig.json && vite build --config frontend/vite.config.ts",
     "tauri": "node scripts/tauri-cli.mjs",
     "start:sidecar": "node dist/bridge/sidecar.js",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "npm run build && node --test scripts/*.test.mjs"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.0.0",

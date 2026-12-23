@@ -23,13 +23,25 @@ export type ToolPermission = (toolName: string, input: Record<string, unknown>) 
 
 export class ToolRegistry {
   private readonly tools = new Map<string, AgentTool>();
+  private queue: Promise<unknown> = Promise.resolve();
   register(tool: AgentTool): this {
     if (this.tools.has(tool.name)) throw new Error(`Tool already registered: ${tool.name}`);
     this.tools.set(tool.name, tool);
     return this;
   }
   definitions() { return [...this.tools.values()].map(({ name, description, inputSchema }) => ({ name, description, inputSchema })); }
-  async execute(name: string, input: Record<string, unknown>, authorize: ToolPermission, signal?: AbortSignal): Promise<unknown> {
+  execute(name: string, input: Record<string, unknown>, authorize: ToolPermission, signal?: AbortSignal): Promise<unknown> {
+    const result = this.queue.then(() => this.executeTool(name, input, authorize, signal));
+    this.queue = result.catch(() => undefined);
+    if (!signal) return result;
+    return new Promise((resolve, reject) => {
+      const abort = () => reject(signal.reason instanceof Error ? signal.reason : new Error("Agent run cancelled"));
+      if (signal.aborted) abort();
+      else signal.addEventListener("abort", abort, { once: true });
+      result.then(value => { signal.removeEventListener("abort", abort); resolve(value); }, error => { signal.removeEventListener("abort", abort); reject(error); });
+    });
+  }
+  private async executeTool(name: string, input: Record<string, unknown>, authorize: ToolPermission, signal?: AbortSignal): Promise<unknown> {
     const tool = this.tools.get(name);
     if (!tool) throw new Error(`Unknown tool: ${name}`);
     throwIfAborted(signal);

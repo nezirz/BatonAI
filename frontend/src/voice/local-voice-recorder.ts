@@ -18,16 +18,26 @@ export async function startLocalVoiceCapture(onSpeechEnd?: () => void): Promise<
   let speechStarted = false;
   let silenceTriggered = false;
   let lastSpeechAt = 0;
+  let sampleCount = 0;
+  let lastSpeechSample = 0;
+  const maxSamples = context.sampleRate * MAX_SECONDS;
 
   processor.onaudioprocess = event => {
+    if (silenceTriggered) return;
     const samples = new Float32Array(event.inputBuffer.getChannelData(0));
-    chunks.push(samples);
     let squareSum = 0;
     for (const sample of samples) squareSum += sample * sample;
     const rms = Math.sqrt(squareSum / samples.length);
     const now = performance.now();
     if (rms > 0.015) { speechStarted = true; lastSpeechAt = now; }
-    else if (speechStarted && !silenceTriggered && now - lastSpeechAt >= 1_200) {
+    const remaining = maxSamples - sampleCount;
+    const chunk = samples.length > remaining ? samples.slice(0, remaining) : samples;
+    chunks.push(chunk);
+    sampleCount += chunk.length;
+    if (!speechStarted) {
+      while (chunks.length > 1 && sampleCount - chunks[0].length >= context.sampleRate * 0.25) sampleCount -= chunks.shift()!.length;
+    } else if (rms > 0.015) lastSpeechSample = sampleCount;
+    if (speechStarted && (now - lastSpeechAt >= 800 || sampleCount >= maxSamples)) {
       silenceTriggered = true;
       window.setTimeout(() => onSpeechEnd?.(), 0);
     }
@@ -50,20 +60,19 @@ export async function startLocalVoiceCapture(onSpeechEnd?: () => void): Promise<
   return {
     async stop() {
       await cleanup();
-      const sampleCount = chunks.reduce((count, chunk) => count + chunk.length, 0);
-      if (!sampleCount) throw new Error("No audio was captured. Check the selected microphone and try again.");
-      if (sampleCount > context.sampleRate * MAX_SECONDS) throw new Error("Qwen3-ASR accepts voice clips up to 60 seconds. Please record a shorter task.");
-      return encodeWav16k(resample(chunks, sampleCount, context.sampleRate));
+      if (!speechStarted || !sampleCount) throw new Error("No speech was captured. Check the selected microphone and try again.");
+      const trimmedCount = Math.min(sampleCount, lastSpeechSample + Math.round(context.sampleRate * 0.2));
+      return encodeWav16k(resample(chunks, sampleCount, context.sampleRate, trimmedCount));
     },
     cancel: cleanup
   };
 }
 
-function resample(chunks: Float32Array[], sampleCount: number, sourceRate: number): Int16Array {
+function resample(chunks: Float32Array[], sampleCount: number, sourceRate: number, trimmedCount = sampleCount): Int16Array {
   const source = new Float32Array(sampleCount);
   let offset = 0;
   for (const chunk of chunks) { source.set(chunk, offset); offset += chunk.length; }
-  const targetCount = Math.round(sampleCount * TARGET_RATE / sourceRate);
+  const targetCount = Math.round(trimmedCount * TARGET_RATE / sourceRate);
   const result = new Int16Array(targetCount);
   const step = sourceRate / TARGET_RATE;
   for (let i = 0; i < targetCount; i++) {

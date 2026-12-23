@@ -23,6 +23,11 @@ const APPLESCRIPT = String.raw`on run argv
     set targetName to item 2 of argv
     set frontProcess to first process whose name is targetName
     set frontmost of frontProcess to true
+    repeat 20 times
+      if frontmost of frontProcess is true then exit repeat
+      delay 0.025
+    end repeat
+    if frontmost of frontProcess is not true then error "Could not focus the target application" number 1006
     set targetWindow to item 3 of argv
     if targetWindow is not "" then
       set foundTargetWindow to false
@@ -41,9 +46,7 @@ const APPLESCRIPT = String.raw`on run argv
     end if
     if actionName is "window" then return "Selected window " & targetWindow & " in " & targetName
     if actionName is "activate" then return "Activated " & targetName
-    if actionName is "clickAt" then
-      set xFraction to item 4 of argv as real
-      set yFraction to item 5 of argv as real
+    if actionName is "clickAt" or actionName is "bounds" then
       set clickWindow to missing value
       if targetWindow is "" then
         try
@@ -62,9 +65,14 @@ const APPLESCRIPT = String.raw`on run argv
       if clickWindow is missing value then error "No target app window is available for coordinate clicking" number 1005
       set windowPosition to position of clickWindow
       set windowSize to size of clickWindow
-      set clickX to (item 1 of windowPosition) + ((item 1 of windowSize) * xFraction)
-      set clickY to (item 2 of windowPosition) + ((item 2 of windowSize) * yFraction)
-      click at {clickX, clickY}
+      set boundsText to (item 1 of windowPosition as integer as string) & "," & (item 2 of windowPosition as integer as string) & "," & (item 1 of windowSize as integer as string) & "," & (item 2 of windowSize as integer as string)
+      if actionName is "bounds" then return boundsText
+      if boundsText is not (item 6 of argv) then error "Target window moved or resized; take a new screenshot" number 1007
+      set xFraction to item 4 of argv as real
+      set yFraction to item 5 of argv as real
+      set clickX to round ((item 1 of windowPosition) + (((item 1 of windowSize) - 1) * xFraction)) rounding down
+      set clickY to round ((item 2 of windowPosition) + (((item 2 of windowSize) - 1) * yFraction)) rounding down
+      tell frontProcess to click at {clickX, clickY}
       return "Clicked the visible app window at the approved normalized coordinates"
     end if
     if actionName is "read" then
@@ -84,7 +92,7 @@ const APPLESCRIPT = String.raw`on run argv
                 try
                   set elementName to name of elementItem as string
                   set elementRole to class of elementItem as string
-                  if elementName is not "" and {"button", "checkbox", "radio button", "text field", "text area", "pop up button", "menu item", "tab"} contains elementRole and not (seenNames contains (elementRole & ": " & elementName)) then
+                  if elementName is not "" and {"button", "checkbox", "radio button", "text field", "text area", "combo box", "pop up button", "menu item", "tab"} contains elementRole and not (seenNames contains (elementRole & ": " & elementName)) then
                     set end of seenNames to elementRole & ": " & elementName
                   end if
                 end try
@@ -164,13 +172,16 @@ const ALLOWED_KEYS = new Set([
   "return", "tab", "shift+tab", "escape", "space", "delete", "up", "down", "left", "right",
   "command+a", "command+c", "command+v", "command+z", "command+shift+z", "control+a"
 ]);
-const CLICKABLE_ROLES = new Set(["button", "checkbox", "radio button", "pop up button", "menu item", "tab"]);
+const CLICKABLE_ROLES = new Set(["button", "checkbox", "radio button", "pop up button", "menu item", "tab", "text field", "text area", "combo box"]);
 
 /** macOS Accessibility UI scripting for the app captured before approval or named by the model. */
 export class DesktopSession {
   private queue: Promise<unknown> = Promise.resolve();
   private targetApplication = "";
   private targetWindow = "";
+  private lastScreenshot?: { application: string; window: string; bounds: string };
+
+  constructor(private readonly executeFile = execFileAsync) {}
 
   async prepare(application?: string, window?: string, signal?: AbortSignal): Promise<Record<string, unknown>> {
     const requested = application?.trim();
@@ -207,7 +218,7 @@ export class DesktopSession {
   end tell
 end run`;
       try {
-        const { stdout } = await execFileAsync("/usr/bin/osascript", ["-e", script, "--", command], { encoding: "utf8", timeout: 15_000, maxBuffer: 64 * 1024, signal });
+        const { stdout } = await this.executeFile("/usr/bin/osascript", ["-e", script, "--", command], { encoding: "utf8", timeout: 15_000, maxBuffer: 64 * 1024, signal });
         throwIfAborted(signal);
         return stdout.trim() || "The command was sent once to Terminal. Inspect its visible output; do not send it again.";
       } catch (error) {
@@ -225,7 +236,7 @@ end run`;
       if (process.platform !== "darwin") throw new Error("Opening desktop applications currently requires macOS");
       throwIfAborted(signal);
       try {
-        await execFileAsync("/usr/bin/open", ["-a", name, ...(targetUrl ? [targetUrl] : [])], {
+        await this.executeFile("/usr/bin/open", ["-a", name, ...(targetUrl ? [targetUrl] : [])], {
           encoding: "utf8", timeout: 20_000, maxBuffer: 64 * 1024, signal
         });
         throwIfAborted(signal);
@@ -252,14 +263,17 @@ end run`;
       const original = join(directory, "capture.png");
       const optimized = join(directory, "capture.jpg");
       try {
-        await this.runTargetScript("activate", [], signal);
-        await new Promise(resolve => setTimeout(resolve, 250));
+        this.lastScreenshot = undefined;
+        const bounds = await this.runTargetScript("bounds", [], signal);
+        if (!/^-?\d+,-?\d+,\d+,\d+$/.test(bounds) || bounds.split(",").slice(2).some(value => Number(value) <= 0)) throw new Error("Invalid target window bounds");
         throwIfAborted(signal);
-        await execFileAsync("/usr/sbin/screencapture", ["-x", "-t", "png", original], { encoding: "utf8", timeout: 15_000, maxBuffer: 64 * 1024, signal });
-        await execFileAsync("/usr/bin/sips", ["-Z", "1600", "-s", "format", "jpeg", "-s", "formatOptions", "72", original, "--out", optimized], { encoding: "utf8", timeout: 15_000, maxBuffer: 64 * 1024, signal });
+        await this.executeFile("/usr/sbin/screencapture", ["-x", "-R", bounds, "-t", "png", original], { encoding: "utf8", timeout: 15_000, maxBuffer: 64 * 1024, signal });
+        await this.executeFile("/usr/bin/sips", ["-Z", "1600", "-s", "format", "jpeg", "-s", "formatOptions", "72", original, "--out", optimized], { encoding: "utf8", timeout: 15_000, maxBuffer: 64 * 1024, signal });
         const image = await readFile(optimized);
         throwIfAborted(signal);
         if (image.length > 4 * 1024 * 1024) throw new Error("Optimized screenshot is larger than 4 MiB");
+        if (await this.runTargetScript("bounds", [], signal) !== bounds) throw new Error("Target window moved or resized during capture; take a new screenshot");
+        this.lastScreenshot = { application: this.targetApplication, window: this.targetWindow, bounds };
         return { mediaType: "image/jpeg", data: image.toString("base64") };
       } catch (error) {
         if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : new Error("Desktop screenshot cancelled");
@@ -272,14 +286,20 @@ end run`;
   }
 
   click(role: string, name: string, signal?: AbortSignal): Promise<string> {
-    if (!CLICKABLE_ROLES.has(role)) throw new Error("Role must be button, checkbox, radio button, pop up button, menu item, or tab");
+    if (!CLICKABLE_ROLES.has(role)) throw new Error("Role must be button, checkbox, radio button, pop up button, menu item, tab, text field, text area, or combo box");
     validateName(name);
     return this.serial(() => this.runTargetScript("click", [role, name], signal), signal);
   }
 
   clickAt(x: number, y: number, signal?: AbortSignal): Promise<string> {
     if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || x > 1 || y < 0 || y > 1) throw new Error("Click coordinates must be fractions from 0 to 1 within the selected app window");
-    return this.serial(() => this.runTargetScript("clickAt", [String(x), String(y)], signal), signal);
+    return this.serial(async () => {
+      const screenshot = this.lastScreenshot;
+      if (!screenshot || screenshot.application !== this.targetApplication || screenshot.window !== this.targetWindow) throw new Error("Take a screenshot of the selected app and window before coordinate clicking");
+      const bounds = await this.runTargetScript("bounds", [], signal);
+      if (bounds !== screenshot.bounds) throw new Error("Target window moved or resized; take a new screenshot before clicking");
+      return this.runTargetScript("clickAt", [String(x), String(y), bounds], signal);
+    }, signal);
   }
 
   type(text: string, signal?: AbortSignal): Promise<string> {
@@ -301,7 +321,7 @@ end run`;
     if (process.platform !== "darwin") throw new Error("Desktop automation currently requires macOS");
     throwIfAborted(signal);
     try {
-      const { stdout } = await execFileAsync("/usr/bin/osascript", ["-e", APPLESCRIPT, "--", ...args], { encoding: "utf8", timeout: 15_000, maxBuffer: 512 * 1024, signal });
+      const { stdout } = await this.executeFile("/usr/bin/osascript", ["-e", APPLESCRIPT, "--", ...args], { encoding: "utf8", timeout: 15_000, maxBuffer: 512 * 1024, signal });
       throwIfAborted(signal);
       return stdout.trim().slice(0, 24_000);
     } catch (error) {

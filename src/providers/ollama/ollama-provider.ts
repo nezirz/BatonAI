@@ -45,29 +45,36 @@ export class OllamaProvider extends BaseProvider {
     const reader = response.body?.getReader();
     if (!reader) throw new Error("Ollama returned an empty streaming response");
     const decoder = new TextDecoder(); let buffer = "";
+    let toolIndex = 0;
+    let completed = false;
+    function* parseLine(line: string): Generator<ChatChunk> {
+      if (!line.trim()) return;
+      const raw = JSON.parse(line) as Record<string, any>;
+      if (raw.error) throw new Error(`Ollama stream failed: ${raw.error}`);
+      if (raw.message?.content) yield { type: "text", text: raw.message.content };
+      for (const call of raw.message?.tool_calls ?? []) {
+        const index = toolIndex++;
+        yield { type: "tool-call-delta", index, id: call.id ?? `ollama-${index}`, name: call.function?.name, argumentsDelta: JSON.stringify(call.function?.arguments ?? {}) };
+      }
+      if (raw.done) {
+        completed = true;
+        yield { type: "usage", inputTokens: raw.prompt_eval_count, outputTokens: raw.eval_count };
+        yield { type: "done", stopReason: raw.done_reason };
+      }
+    }
     try {
-      while (true) {
+      while (!completed) {
         const { value, done } = await reader.read(); if (done) break;
         buffer += decoder.decode(value, { stream: true });
         const lines = buffer.split("\n"); buffer = lines.pop() ?? "";
-        for (const line of lines) if (line.trim()) {
-          const raw = JSON.parse(line) as Record<string, any>;
-          if (raw.message?.content) yield { type: "text", text: raw.message.content };
-          for (const [index, call] of (raw.message?.tool_calls ?? []).entries()) {
-            yield { type: "tool-call-delta", index, id: call.id ?? `ollama-${index}`, name: call.function?.name, argumentsDelta: JSON.stringify(call.function?.arguments ?? {}) };
-          }
-          if (raw.done) { yield { type: "usage", inputTokens: raw.prompt_eval_count, outputTokens: raw.eval_count }; yield { type: "done", stopReason: raw.done_reason }; }
+        for (const line of lines) {
+          yield* parseLine(line);
+          if (completed) break;
         }
       }
-      if (buffer.trim()) {
-        const raw = JSON.parse(buffer) as Record<string, any>;
-        if (raw.message?.content) yield { type: "text", text: raw.message.content };
-        for (const [index, call] of (raw.message?.tool_calls ?? []).entries()) {
-          yield { type: "tool-call-delta", index, id: call.id ?? `ollama-${index}`, name: call.function?.name, argumentsDelta: JSON.stringify(call.function?.arguments ?? {}) };
-        }
-        if (raw.done) yield { type: "done", stopReason: raw.done_reason };
-      }
-    } finally { reader.releaseLock(); }
+      if (!completed) yield* parseLine(buffer + decoder.decode());
+      if (!completed) throw new Error("Ollama stream ended before the response was complete");
+    } finally { await reader.cancel().catch(() => undefined); reader.releaseLock(); }
   }
 }
 

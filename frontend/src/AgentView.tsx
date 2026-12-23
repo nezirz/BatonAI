@@ -70,7 +70,7 @@ export function AgentView({ client, models, preferredModelId, onPreferredModelCh
 
   const run = async (spokenText?: string) => {
     const text = (spokenText ?? input).trim();
-    if ((!text && attachedImages.length === 0) || busy) return;
+    if ((!text && attachedImages.length === 0) || activeRun.current) return;
     const nextMessages: ChatMessage[] = [...messages, { role: "user", content: text, ...(attachedImages.length ? { images: attachedImages.map(item => item.image) } : {}) }];
     const controller = new AbortController();
     activeRun.current = controller;
@@ -121,7 +121,7 @@ export function AgentView({ client, models, preferredModelId, onPreferredModelCh
         setVoiceListening(false);
         setLocalError(reason instanceof Error ? reason.message : String(reason));
       }
-    } finally { setVoiceBusy(false); }
+    } finally { if (epoch === voiceSessionEpoch.current) setVoiceBusy(false); }
   };
 
   const stopVoiceSession = async () => {
@@ -163,6 +163,7 @@ export function AgentView({ client, models, preferredModelId, onPreferredModelCh
     setVoiceTranscript("Transcribing locally…");
     try {
       const audioBase64 = await capture.stop();
+      if (!voiceSessionActive.current || epoch !== voiceSessionEpoch.current) return;
       const transcript = (await client.request("voice.transcribe", { audioBase64 })).trim();
       if (!voiceSessionActive.current || epoch !== voiceSessionEpoch.current) return;
       if (!transcript) {
@@ -187,9 +188,11 @@ export function AgentView({ client, models, preferredModelId, onPreferredModelCh
         setLocalError(reason instanceof Error ? reason.message : String(reason));
       }
     } finally {
-      setVoiceTranscribing(false);
-      setVoiceBusy(false);
-      if (voiceSessionActive.current && epoch === voiceSessionEpoch.current) await startVoiceCapture(epoch);
+      if (epoch === voiceSessionEpoch.current) {
+        setVoiceTranscribing(false);
+        setVoiceBusy(false);
+        if (voiceSessionActive.current) await startVoiceCapture(epoch);
+      }
     }
   };
 
