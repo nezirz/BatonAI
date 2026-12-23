@@ -19,7 +19,7 @@ export function createDesktopTools(session: DesktopSession): AgentTool[] {
     },
     {
       name: "desktop_terminal_run",
-      description: "Open macOS Terminal and type the exact one-line command the user requested, then press Return. The command appears in the permission prompt and is not changed or expanded. Use only for an explicit user request to run a Terminal command; approval is required before it is sent.",
+      description: "Open macOS Terminal and run the exact one-line command the user requested in a new Terminal session, returning its currently visible output. A long-running command may still be running. The command appears in the permission prompt and is not changed or expanded. Use only for an explicit user request to run a Terminal command; approval is required before it is sent.",
       inputSchema: { type: "object", properties: { command: { type: "string", minLength: 1, maxLength: 4000, description: "Exact one-line shell command requested by the user" } }, required: ["command"], additionalProperties: false },
       execute: (input, signal) => session.runTerminalCommand(requiredString(input.command, "command"), signal)
     },
@@ -87,13 +87,13 @@ export function createDesktopTools(session: DesktopSession): AgentTool[] {
     },
     {
       name: "desktop_press",
-      description: "Press one supported navigation or editing key in the selected app. Set application to the exact running process name when needed.",
+      description: "Press one supported navigation or editing key in the selected app. Use command+l to focus a browser address/search bar, then desktop_type the user's query and press return. Set application to the exact running process name when needed.",
       inputSchema: {
         type: "object",
         properties: {
           key: {
             type: "string",
-            enum: ["return", "tab", "shift+tab", "escape", "space", "delete", "up", "down", "left", "right", "command+a", "command+c", "command+v", "command+z", "command+shift+z", "control+a"]
+            enum: ["return", "tab", "shift+tab", "escape", "space", "delete", "up", "down", "left", "right", "command+l", "command+a", "command+c", "command+v", "command+z", "command+shift+z", "control+a"]
           },
           application: { type: "string", description: "Optional exact running app process name, such as Safari" },
           window: { type: "string", description: "Optional exact window title to target" }

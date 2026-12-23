@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { currentMonitor, getCurrentWindow, LogicalPosition, LogicalSize } from "@tauri-apps/api/window";
 import { ModelManagementBridgeClient, type BridgePermissionRequest } from "../../src/bridge/management-bridge-client.js";
 import type { ManagedProviderConfig, ModelManagerSnapshot } from "../../src/models/model-manager.js";
-import type { ModelCapabilities, ProviderKind } from "../../src/providers/base/types.js";
+import type { ChatMessage, ModelCapabilities, ProviderKind } from "../../src/providers/base/types.js";
 import type { ModelSmokeCheckResult } from "../../src/models/model-management-service.js";
 import type { RoutableModel } from "../../src/router/model-router.js";
 import { AgentView } from "./AgentView.js";
@@ -39,6 +39,7 @@ export function App() {
   const [preferredModelId, setPreferredModelId] = useState(() => window.localStorage.getItem("batonai.preferredModel") ?? "");
   const [snapshotLoaded, setSnapshotLoaded] = useState(false);
   const [compactHeight, setCompactHeight] = useState(114);
+  const [agentConversation, setAgentConversation] = useState<ChatMessage[]>([]);
   const [pendingApproval, setPendingApproval] = useState<BridgePermissionRequest>();
   const initialViewChosen = useRef(false);
 
@@ -292,7 +293,7 @@ export function App() {
 
     <main className="main-content">
       <header className="topbar"><div><span className="breadcrumb">Settings</span><span className="crumb-slash">/</span><strong>AI Models</strong></div><div className="topbar-right"><span className="privacy-pill"><span className="status-dot" /> Cloud use requires permission</span><span className="avatar">B</span></div></header>
-      {activeView === "agent" ? (client ? <AgentView client={client} models={snapshot.models} preferredModelId={preferredModelId} onPreferredModelChange={chooseModel} onError={setError} onOpenModels={() => { setShowAdvancedSettings(false); setActiveView("models"); }} onCompactHeightChange={setCompactHeight} /> : <div className="page-wrap"><div className="empty-state">Connecting to the BatonAI runtime…</div></div>) : <div className={`page-wrap ${showAdvancedSettings ? "advanced-models" : "simple-models"}`}>
+      {activeView === "agent" ? (client ? <AgentView client={client} models={snapshot.models} preferredModelId={preferredModelId} onPreferredModelChange={chooseModel} onError={setError} onOpenModels={() => { setShowAdvancedSettings(false); setActiveView("models"); }} onCompactHeightChange={setCompactHeight} initialMessages={agentConversation} onMessagesChange={setAgentConversation} /> : <div className="page-wrap"><div className="empty-state">Connecting to the BatonAI runtime…</div></div>) : <div className={`page-wrap ${showAdvancedSettings ? "advanced-models" : "simple-models"}`}>
         <section className="simple-model-home">
           <header className="simple-home-heading"><div><div className="eyebrow">BATONAI SETUP</div><h1>AI Models</h1><p>Choose which model BatonAI uses for your tasks.</p></div><button className="secondary-button" onClick={() => setShowAdvancedSettings(true)}>More settings <span>↗</span></button></header>
           {error && <div className="alert error-alert"><span>!</span><div><strong>Needs attention</strong><p>{error}</p></div><button onClick={() => setError("")}>×</button></div>}

@@ -1,0 +1,225 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { readFile } from "node:fs/promises";
+import ts from "typescript";
+import { compactTextContext } from "../dist/providers/base/text-context.js";
+import { AgentApplicationService, recentAutomationContext } from "../dist/agent/agent-application-service.js";
+import { ModelManagementService } from "../dist/models/model-management-service.js";
+import { OllamaProvider } from "../dist/providers/ollama/ollama-provider.js";
+import { DesktopSession } from "../dist/tools/desktop/desktop-session.js";
+import { AgentEngine } from "../dist/agent/agent-engine.js";
+import { ModelManagementBridgeServer, createManagementBridgeToken } from "../dist/bridge/management-bridge-server.js";
+import { ModelManagementBridgeClient } from "../dist/bridge/management-bridge-client.js";
+
+const source = await readFile(new URL("../frontend/src/voice/voice-dialogue.ts", import.meta.url), "utf8");
+const { outputText } = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ES2022 } });
+const { emptyVoiceDraft, receiveVoiceTranscript } = await import(`data:text/javascript;base64,${Buffer.from(outputText).toString("base64")}`);
+const preview = text => receiveVoiceTranscript(emptyVoiceDraft(), text).draft;
+
+for (const confirmation of ["yes", "Yes.", "YES!", "Yes,", "continue", "Continue."]) {
+  test(`voice confirmation '${confirmation}' runs only the pending transcript`, () => {
+    const draft = preview("Open Brave and search for Odlučila tetka");
+    assert.equal(draft.phase, "confirm");
+    const next = receiveVoiceTranscript(draft, confirmation);
+    assert.equal(next.command, draft.text);
+    assert.deepEqual(next.draft, emptyVoiceDraft());
+    assert.equal(receiveVoiceTranscript(next.draft, confirmation).command, undefined);
+  });
+}
+
+test("a command never executes just because it was transcribed", () => {
+  const next = receiveVoiceTranscript(emptyVoiceDraft(), "run Terminal and run pwd");
+  assert.equal(next.command, undefined);
+  assert.equal(next.draft.text, "run Terminal and run pwd");
+});
+
+test("rejecting a transcript requires a correction and a fresh confirmation", () => {
+  let next = receiveVoiceTranscript(preview("search the wrong song"), "No.");
+  assert.equal(next.draft.phase, "revise");
+  next = receiveVoiceTranscript(next.draft, "yes");
+  assert.equal(next.command, undefined);
+  next = receiveVoiceTranscript(next.draft, "I meant search for Odlučila tetka");
+  assert.equal(next.command, undefined);
+  assert.equal(next.draft.text, "search for Odlučila tetka");
+  assert.equal(receiveVoiceTranscript(next.draft, "yes").command, "search for Odlučila tetka");
+});
+
+for (const phrase of ["repeat", "Repeat!", "cancel", "Cancel."]) {
+  test(`'${phrase}' discards the old transcript`, () => {
+    const next = receiveVoiceTranscript(preview("old command"), phrase);
+    assert.equal(next.command, undefined);
+    assert.deepEqual(next.draft, emptyVoiceDraft());
+    assert.equal(receiveVoiceTranscript(next.draft, "continue").command, undefined);
+    assert.equal(receiveVoiceTranscript(next.draft, "new command").draft.text, "new command");
+  });
+}
+
+test("confirmation words inside a longer sentence cannot approve a command", () => {
+  for (const text of ["yes but change the song", "okay no", "no, do something else", "please say yes"]) {
+    const next = receiveVoiceTranscript(preview("old command"), text);
+    assert.equal(next.command, undefined);
+    assert.equal(next.draft.phase, "confirm");
+  }
+});
+
+test("only simple English controls can confirm or reject a draft", () => {
+  for (const text of ["da", "ne", "potvrdi", "u redu", "ponovi", "OK"]) {
+    const next = receiveVoiceTranscript(preview("old command"), text);
+    assert.equal(next.command, undefined);
+    assert.equal(next.draft.phase, "confirm");
+    assert.equal(next.draft.text, text);
+  }
+});
+
+test("system instructions survive long conversation compaction", () => {
+  const system = { role: "system", content: "Always preserve the target and never bypass approval." };
+  const context = compactTextContext([system, { role: "user", content: "old ".repeat(5000) }, { role: "assistant", content: "tool result ".repeat(5000) }, { role: "user", content: "now fill that field" }], { contextWindow: 1024 });
+  assert.equal(context.messages[0].content, system.content);
+  assert.equal(context.messages.at(-1).content, "now fill that field");
+});
+
+const toolTurn = (name, args, result, id = "call-1") => [
+  { role: "assistant", content: "", toolCalls: [{ id, name, arguments: args }] },
+  { role: "tool", name, toolCallId: id, content: typeof result === "string" ? result : JSON.stringify(result) }
+];
+
+test("follow-up context uses successful app/page observations, not failed targets", () => {
+  const messages = [
+    ...toolTurn("desktop_open_application", { application: "Brave Browser" }, "Opened Brave Browser"),
+    ...toolTurn("desktop_read", { application: "Brave Browser" }, { text: "Application: Brave Browser\nWindow: Search results" }),
+    ...toolTurn("desktop_open_application", { application: "Safari" }, { error: "Permission denied" })
+  ];
+  const context = recentAutomationContext(messages);
+  assert.match(context, /Brave Browser/);
+  assert.match(context, /Search results/);
+  assert.doesNotMatch(context, /Safari/);
+  assert.match(recentAutomationContext([...messages, ...toolTurn("browser_open", { url: "https://example.com" }, { url: "https://example.com", title: "Example" })]), /isolated-browser/);
+});
+
+test("switching apps drops the previous app's URL from the active context", () => {
+  const messages = [
+    ...toolTurn("desktop_open_application", { application: "Brave Browser", url: "https://example.com" }, "Opened Brave Browser"),
+    ...toolTurn("desktop_terminal_run", { command: "pwd" }, "Sent the command once")
+  ];
+  const context = recentAutomationContext(messages);
+  assert.match(context, /Terminal/);
+  assert.doesNotMatch(context, /example.com|Brave Browser/);
+});
+
+test("agent prompt keeps follow-ups in the named browser and preserves prior messages", async () => {
+  let options;
+  const service = new AgentApplicationService({ run: async value => { options = value; } }, {});
+  const history = toolTurn("desktop_open_application", { application: "Brave Browser" }, "Opened Brave Browser");
+  await service.run({ messages: [...history, { role: "user", content: "now search for the song" }] }, async () => ({ allowed: true }));
+  assert.match(options.messages[0].content, /Complete every part/);
+  assert.match(options.messages[0].content, /command\+l/);
+  assert.match(options.messages[0].content, /NOT the user's visible/);
+  assert.match(options.messages[0].content, /Brave Browser/);
+  assert.deepEqual(options.messages.slice(1, -1), history);
+});
+
+test("desktop follow-ups reuse the last target even when the overlay has focus", async () => {
+  const session = new DesktopSession();
+  const calls = [];
+  session.runScript = async args => { calls.push(args); return args[0] === "frontmost" ? "BatonAI" : args[1]; };
+  await session.prepare("Brave");
+  const target = await session.prepare();
+  assert.equal(target.targetApplication, "Brave Browser");
+  assert.deepEqual(calls.at(-1), ["exists", "Brave Browser"]);
+  session.runTargetScript = async (_action, args) => args[0];
+  assert.equal(await session.press("command+l"), "command+l");
+});
+
+test("Terminal sends the exact command once into a fresh Terminal session", { skip: process.platform !== "darwin" }, async () => {
+  const calls = [];
+  const session = new DesktopSession(async (_command, args) => { calls.push(args); return { stdout: "Sent once", stderr: "" }; });
+  assert.equal(await session.runTerminalCommand("pwd"), "Sent once");
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].at(-1), "pwd");
+  assert.match(calls[0][1], /do script \(item 1 of argv\)/);
+  assert.doesNotMatch(calls[0][1], /keystroke/);
+  assert.equal(session.targetApplication, "Terminal");
+});
+
+test("interrupted tasks retain completed results and close unexecuted tool calls", async () => {
+  const controller = new AbortController();
+  const stored = [];
+  const events = [];
+  const history = { start: () => "interrupted-task", appendMessage: (_id, message) => stored.push(message), recordModel() {}, cancel() {} };
+  const selection = { model: { id: "test", provider: "ollama" } };
+  const router = { async *stream() {
+    yield { selection, chunk: { type: "tool-call-delta", index: 0, id: "first", name: "first_action", argumentsDelta: "{}" } };
+    yield { selection, chunk: { type: "tool-call-delta", index: 1, id: "second", name: "second_action", argumentsDelta: "{}" } };
+    yield { selection, chunk: { type: "done" } };
+  } };
+  const tools = { definitions: () => [], execute: async () => { controller.abort(new Error("interrupted")); return "completed first action"; } };
+  await assert.rejects(new AgentEngine(router, tools, history).stream({ messages: [{ role: "user", content: "perform two actions" }], authorizeTool: async () => true, signal: controller.signal }, event => events.push(event)), /interrupted/);
+  assert.deepEqual(events[0], { type: "task", taskId: "interrupted-task" });
+  assert.equal(stored.find(message => message.toolCallId === "first").content, "completed first action");
+  assert.match(stored.find(message => message.toolCallId === "second")?.content ?? "", /not executed|interrupted/i);
+});
+
+const localModel = { id: "local-chat", provider: "ollama", local: true, capabilities: { tools: true, vision: false, streaming: true } };
+const cloudModel = { ...localModel, id: "cloud-chat", provider: "openai", local: false };
+const secrets = { get: async () => { throw new Error("Cloud credentials must not be read"); } };
+const catalog = {
+  listProviders: () => [{ kind: "ollama" }, { kind: "openai" }],
+  listModels: () => [localModel, cloudModel]
+};
+
+test("correction suggestions are local, tool-free, and not an execution request", async t => {
+  let request;
+  t.mock.method(OllamaProvider.prototype, "chat", async value => {
+    request = value;
+    return { model: "local-chat", content: JSON.stringify({ suggestion: "Open Brave", question: "Did you mean Brave?" }), toolCalls: [] };
+  });
+  const controller = new AbortController();
+  const result = await new ModelManagementService(catalog, secrets).suggestVoiceCorrection("Open Breiv", "openai:cloud-chat", controller.signal);
+  assert.equal(result.suggestion, "Open Brave");
+  assert.equal(request.model, "local-chat");
+  assert.equal(request.tools, undefined);
+  assert.equal(request.signal, controller.signal);
+  assert.match(request.messages[0].content, /Preserve song titles/);
+});
+
+test("correction refuses cloud-only models instead of falling back", async () => {
+  const service = new ModelManagementService({ ...catalog, listModels: () => [cloudModel] }, secrets);
+  await assert.rejects(service.suggestVoiceCorrection("run pwd"), /local model/);
+});
+
+async function bridgeFixture(t, service = {}) {
+  const token = createManagementBridgeToken();
+  const bridge = new ModelManagementBridgeServer(service, token);
+  const { url } = await bridge.start();
+  t.after(() => bridge.close());
+  const client = await ModelManagementBridgeClient.connect(url, token);
+  t.after(() => client.close());
+  return client;
+}
+
+test("transcription protocol tags are removed before reviewing the command", { timeout: 5000 }, async t => {
+  t.mock.method(globalThis, "fetch", async () => new Response(JSON.stringify({ message: { content: "language English<asr_text>yes</asr_text>" } })));
+  const client = await bridgeFixture(t);
+  assert.equal(await client.request("voice.transcribe", { audioBase64: "YXVkaW8=" }), "yes");
+});
+
+test("voice correction cancellation crosses the real bridge without executing tools", { timeout: 5000 }, async t => {
+  let started;
+  let cancelled = false;
+  const received = new Promise(resolve => { started = resolve; });
+  const client = await bridgeFixture(t, { suggestVoiceCorrection: async (_transcript, _model, signal) => {
+    started();
+    return new Promise((_resolve, reject) => signal.addEventListener("abort", () => { cancelled = true; reject(signal.reason); }, { once: true }));
+  } });
+  const controller = new AbortController();
+  const pending = client.request("voice.suggest", { transcript: "Open Brave" }, controller.signal);
+  await received;
+  controller.abort();
+  await assert.rejects(pending, /cancelled/i);
+  assert.equal(cancelled, true);
+});
+
+test("invalid local correction output is rejected", async t => {
+  t.mock.method(OllamaProvider.prototype, "chat", async () => ({ model: "local-chat", content: "not json", toolCalls: [] }));
+  await assert.rejects(new ModelManagementService(catalog, secrets).suggestVoiceCorrection("run pwd"), /Edit the text/);
+});

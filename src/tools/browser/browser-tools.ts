@@ -5,7 +5,7 @@ export function createBrowserTools(session: BrowserSession): AgentTool[] {
   return [
     {
       name: "browser_open",
-      description: "Open an HTTP or HTTPS page in BatonAI's isolated browser session and return its visible text.",
+      description: "Open an HTTP or HTTPS page in BatonAI's separate isolated browser session and return its visible text. This does not control the user's Brave/Safari/Chrome window; use desktop_* tools when the user names a desktop browser.",
       inputSchema: { type: "object", properties: { url: { type: "string", description: "HTTP or HTTPS URL" } }, required: ["url"], additionalProperties: false },
       execute: (input, signal) => session.open(requiredString(input.url, "url"), signal)
     },

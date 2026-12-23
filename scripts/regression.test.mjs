@@ -77,10 +77,11 @@ test("editable accessible controls can be focused before typing", async () => {
 
 test("desktop AppleScript compiles on macOS without executing actions", { skip: process.platform !== "darwin" }, async () => {
   const source = await readFile(new URL("../src/tools/desktop/desktop-session.ts", import.meta.url), "utf8");
-  const script = source.match(/const APPLESCRIPT = String.raw`([\s\S]*?)`;/)[1];
+  const scripts = [...source.matchAll(/(?:const APPLESCRIPT = |const script = )String.raw`([\s\S]*?)`;/g)].map(match => match[1]);
+  assert.equal(scripts.length, 2);
   const directory = await mkdtemp(join(tmpdir(), "batonai-compile-test-"));
   try {
-    await promisify(execFile)("/usr/bin/osacompile", ["-o", join(directory, "desktop.scpt"), "-e", script]);
+    for (const [index, script] of scripts.entries()) await promisify(execFile)("/usr/bin/osacompile", ["-o", join(directory, `desktop-${index}.scpt`), "-e", script]);
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
 

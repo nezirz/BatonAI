@@ -36,8 +36,8 @@ export class ModelManagementBridgeClient {
     return client;
   }
 
-  async request<M extends ManagementRpcMethod>(method: M, params: ManagementRpcMethods[M]["params"]): Promise<ManagementRpcMethods[M]["result"]> {
-    return this.sendRequest(method, params);
+  async request<M extends ManagementRpcMethod>(method: M, params: ManagementRpcMethods[M]["params"], signal?: AbortSignal): Promise<ManagementRpcMethods[M]["result"]> {
+    return this.sendRequest(method, params, undefined, signal);
   }
 
   async requestStream(params: ManagementRpcMethods["agent.stream"]["params"], onEvent: (event: AgentStreamEvent) => void, signal?: AbortSignal): Promise<ManagementRpcMethods["agent.stream"]["result"]> {
@@ -131,7 +131,7 @@ export class ModelManagementBridgeClient {
     }
     if (message.type === "stream-event" && typeof message.id === "string" && message.event && typeof message.event === "object") {
       const event = message.event as AgentStreamEvent;
-      if ((event.type === "text" && typeof event.text === "string") || (event.type === "round" && typeof event.round === "number")) this.streamListeners.get(message.id)?.(event);
+      if ((event.type === "text" && typeof event.text === "string") || (event.type === "round" && typeof event.round === "number") || (event.type === "task" && typeof event.taskId === "string")) this.streamListeners.get(message.id)?.(event);
       return;
     }
     if (message.ok === false && message.id === undefined && !this.authenticated) {

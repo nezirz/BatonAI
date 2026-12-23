@@ -27,6 +27,7 @@ export interface ManagementRpcMethods {
   "permission.rule.set": { params: { toolName: string; effect: StoredPermissionEffect }; result: null };
   "permission.rule.remove": { params: { toolName: string }; result: null };
   "voice.transcribe": { params: { audioBase64: string }; result: string };
+  "voice.suggest": { params: { transcript: string; preferredModelId?: string }; result: { suggestion: string; question: string } };
 }
 
 export interface ManagementStreamEvent { id: string; event: AgentStreamEvent }

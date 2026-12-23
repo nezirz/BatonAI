@@ -28,14 +28,15 @@ export function compactTextContext(messages: ChatMessage[], budget: TextContextB
   if (!Number.isFinite(charactersPerToken) || charactersPerToken <= 0) throw new Error("charactersPerToken must be positive");
 
   const maxCharacters = Math.max(1, Math.floor(contextWindow * inputFraction * charactersPerToken));
-  let remainingCharacters = maxCharacters;
   let omittedCharacters = 0;
   let insertedOmissionNote = false;
   const compacted = messages.map(message => ({ ...message }));
+  let remainingCharacters = Math.max(0, maxCharacters - compacted.filter(message => message.role === "system").reduce((sum, message) => sum + message.content.length, 0));
 
   // Keep recent conversation intact first. Older content is shortened before newer content.
   for (let index = compacted.length - 1; index >= 0; index--) {
     const message = compacted[index]!;
+    if (message.role === "system") continue;
     const content = message.content;
     if (content.length <= remainingCharacters) {
       remainingCharacters -= content.length;

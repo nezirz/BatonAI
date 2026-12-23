@@ -42,8 +42,11 @@ Tool actions pause for permission by default. Review each request and choose **A
 
 1. Keep Ollama running and install the local transcription model once: `ollama pull frozenlab/qwen3-asr:0.6b`.
 2. In the compact Agent window, click the microphone icon once and allow microphone access. The voice conversation stays active until you click the icon again.
-3. Speak a command in English. After about 0.8 seconds of silence, BatonAI transcribes locally, shows the text for 2 seconds, then submits it. After the task finishes, the text clears and BatonAI listens for the next command.
-4. Approve or deny each tool action in the permission dialog. Use the square icon to stop the voice conversation and the × icon to interrupt the current agent run.
+3. Speak a command in English. After about 0.8 seconds of silence, BatonAI transcribes locally and asks you to review it. Nothing runs automatically. Say **yes** or **continue** to run the displayed command, **no** to correct it, **repeat** to discard it and record again, or **cancel** to discard it. Only these English control words are recognized, apart from case and trailing punctuation.
+4. You can also use the review buttons, **Edit text**, or **Suggest correction locally**. A suggestion uses a configured local chat model without tools or cloud fallback and still needs confirmation. Names, song titles, URLs, paths, and shell commands must not be silently changed. Review suggestions carefully.
+5. Approve or deny each tool action separately in the permission dialog. Transcript confirmation does not grant tool permission. Use the microphone button to stop the voice conversation and the × icon to interrupt the current agent run. After a task finishes, listening resumes.
+
+Follow-up commands retain the current conversation and recent successful app/page context, including when returning from model settings during the same app session. For a named browser such as Brave, the agent uses desktop tools rather than switching to BatonAI's separate isolated browser. For example, say “Open Brave and search for Odlučila tetka”, confirm with “yes”, then give your next instruction about that page. “Open Terminal and run pwd” uses the approved Terminal command tool once in a new Terminal session.
 
 Voice transcription uses the Qwen3-ASR 0.6B model through local Ollama; recordings up to 60 seconds are accepted. Audio is sent only to `127.0.0.1:11434` on this Mac. This does not use Apple Speech Recognition, Siri, or Dictation. macOS still asks for microphone access because the app needs to record audio.
 

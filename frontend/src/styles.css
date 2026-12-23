@@ -83,6 +83,14 @@ h1 { font: 700 26px Manrope, sans-serif; letter-spacing: -.8px; margin-bottom: 6
 .compact-action.cloud.enabled { color: #e4c67d; }
 .compact-action.send { width: 30px; height: 30px; color: #d9eaff; background: #356bc2; font-size: 19px; }
 .compact-action.send:disabled { color: #87918a; background: #344239; opacity: .7; }
+.voice-dialogue { width: 100%; max-height: 360px; overflow-y: auto; padding: 10px 12px; border: 1px solid #405548; border-radius: 12px; background: rgba(21, 29, 24, .97); color: #d3e3d6; font-size: 11px; line-height: 1.45; }
+.voice-dialogue p { margin: 0 0 8px; overflow-wrap: anywhere; }
+.voice-dialogue .voice-question { color: #c4dafa; }
+.voice-dialogue .voice-heard { max-height: 54px; overflow: auto; color: #98aa9c; }
+.voice-dialogue textarea { width: 100%; resize: vertical; max-height: 150px; margin-bottom: 8px; padding: 6px; border: 1px solid #526c5a; border-radius: 5px; background: #111a14; color: #e4eee6; font: inherit; }
+.voice-review-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.voice-dialogue button { padding: 5px 8px; border: 1px solid #526c5a; border-radius: 5px; background: #23382a; color: #def0e2; font: inherit; }
+.voice-dialogue button:disabled { opacity: .45; }
 .compact-error { width: 100%; max-height: 38px; overflow: auto; padding: 0 8px; color: #efaaa0; font-size: 9px; line-height: 1.35; }
 .compact-agent .agent-heading, .compact-agent .agent-layout, .compact-agent > .agent-page > .alert { display: none; }
 .app-shell.simple-settings { display: block; width: 100vw; height: 100vh; min-height: 0; overflow: auto; background: radial-gradient(ellipse at 75% -20%, rgba(59, 97, 77, .12), transparent 50%), #101313; }

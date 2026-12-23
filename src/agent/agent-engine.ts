@@ -15,7 +15,7 @@ export interface AgentRunOptions {
   signal?: AbortSignal;
 }
 
-export type AgentStreamEvent = { type: "text"; text: string } | { type: "round"; round: number };
+export type AgentStreamEvent = { type: "text"; text: string } | { type: "round"; round: number } | { type: "task"; taskId: string };
 
 export class AgentEngine {
   constructor(private readonly router: ModelRouter, private readonly tools: ToolRegistry, private readonly history?: TaskHistoryStore) {}
@@ -31,6 +31,7 @@ export class AgentEngine {
     const taskId = this.history?.start({ task: options.task, privateData: options.privateData, allowCloud: options.allowCloud }, messages);
     const terminalCommandResults = new Map<string, unknown>();
     try {
+      if (taskId) onEvent?.({ type: "task", taskId });
       for (let round = 0; round <= maxRounds; round++) {
         throwIfAborted(options.signal);
         const contextMessages = compactImageContext(messages).messages;
@@ -87,6 +88,14 @@ export class AgentEngine {
       }
       throw new Error("Agent stopped unexpectedly");
     } catch (error) {
+      const lastAssistant = messages.map(message => message.role).lastIndexOf("assistant");
+      const answeredCalls = new Set(messages.slice(lastAssistant + 1).filter(message => message.role === "tool").map(message => message.toolCallId));
+      for (const call of messages[lastAssistant]?.toolCalls ?? []) {
+        if (answeredCalls.has(call.id)) continue;
+        const message: ChatMessage = { role: "tool", toolCallId: call.id, name: call.name, content: JSON.stringify({ error: "Task interrupted before this tool call was executed. Inspect current state before continuing." }) };
+        messages.push(message);
+        if (taskId) this.history?.appendMessage(taskId, message);
+      }
       if (taskId) {
         const reason = error instanceof Error ? error.message : String(error);
         if (options.signal?.aborted) this.history?.cancel(taskId, reason);

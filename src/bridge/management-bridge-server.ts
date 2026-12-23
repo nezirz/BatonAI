@@ -92,7 +92,7 @@ export class ModelManagementBridgeServer {
         return;
       }
       try {
-        const controller = message.method === "agent.run" || message.method === "agent.stream" ? new AbortController() : undefined;
+        const controller = ["agent.run", "agent.stream", "voice.transcribe", "voice.suggest"].includes(message.method) ? new AbortController() : undefined;
         const activeRun = controller ? { id: message.id, socket, controller } : undefined;
         if (activeRun) this.activeRuns.add(activeRun);
         let result: unknown;
@@ -199,7 +199,13 @@ export class ModelManagementBridgeServer {
         if (typeof input.audioBase64 !== "string" || !input.audioBase64) throw new Error("Recorded voice audio is required");
         if (input.audioBase64.length > 3_000_000) throw new Error("Voice recordings can be up to 60 seconds long");
         if (input.audioBase64.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(input.audioBase64)) throw new Error("Voice audio must be valid base64 WAV data");
-        return transcribeLocalVoice(input.audioBase64);
+        return transcribeLocalVoice(input.audioBase64, signal);
+      }
+      case "voice.suggest": {
+        const input = object(params);
+        if (typeof input.transcript !== "string" || !input.transcript.trim() || input.transcript.length > 4000) throw new Error("A transcript of 1 to 4000 characters is required");
+        if (input.preferredModelId !== undefined && typeof input.preferredModelId !== "string") throw new Error("Preferred model id must be a string");
+        return this.service.suggestVoiceCorrection(input.transcript, input.preferredModelId, signal);
       }
       default: throw new Error(`Unknown management method: ${String(method)}`);
     }
@@ -240,7 +246,7 @@ export class ModelManagementBridgeServer {
   }
 }
 
-async function transcribeLocalVoice(audioBase64: string): Promise<string> {
+async function transcribeLocalVoice(audioBase64: string, signal?: AbortSignal): Promise<string> {
   let response: Response;
   try {
     response = await fetch("http://127.0.0.1:11434/api/chat", {
@@ -252,7 +258,7 @@ async function transcribeLocalVoice(audioBase64: string): Promise<string> {
         options: { temperature: 0 },
         messages: [{ role: "user", content: "", images: [audioBase64] }]
       }),
-      signal: AbortSignal.timeout(120_000)
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(120_000)]) : AbortSignal.timeout(120_000)
     });
   } catch (error) {
     throw new Error(`Could not reach local Ollama for transcription: ${error instanceof Error ? error.message : String(error)}`);
@@ -261,7 +267,7 @@ async function transcribeLocalVoice(audioBase64: string): Promise<string> {
   if (!response.ok) throw new Error(body.error ?? `Ollama transcription failed (HTTP ${response.status})`);
   const output = body.message?.content?.trim() ?? "";
   const marker = output.indexOf("<asr_text>");
-  const transcript = (marker >= 0 ? output.slice(marker + "<asr_text>".length) : output).trim();
+  const transcript = (marker >= 0 ? output.slice(marker + "<asr_text>".length).split("</asr_text>")[0] : output).trim();
   if (!transcript) throw new Error("Qwen3-ASR did not recognize any speech");
   return transcript;
 }

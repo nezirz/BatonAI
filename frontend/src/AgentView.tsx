@@ -6,6 +6,7 @@ import type { StoredAgentRun, StoredPermissionEffect } from "../../src/models/ca
 import type { ChatMessage, ImageContent, ModelDescriptor, TaskKind } from "../../src/providers/base/types.js";
 import { compactImageContext } from "../../src/providers/base/image-context.js";
 import { startLocalVoiceCapture, type LocalVoiceCapture } from "./voice/local-voice-recorder.js";
+import { emptyVoiceDraft, receiveVoiceTranscript, voiceDraftPrompt, type VoiceDraft } from "./voice/voice-dialogue.js";
 
 interface AgentViewProps {
   client: ModelManagementBridgeClient;
@@ -15,15 +16,17 @@ interface AgentViewProps {
   onError(message: string): void;
   onOpenModels(): void;
   onCompactHeightChange(height: number): void;
+  initialMessages?: ChatMessage[];
+  onMessagesChange?(messages: ChatMessage[]): void;
 }
 
 interface PermissionRule { toolName: string; effect: StoredPermissionEffect; updatedAt: string }
 interface AttachedImage { name: string; image: ImageContent; size: number }
 
-export function AgentView({ client, models, preferredModelId, onPreferredModelChange, onError, onOpenModels, onCompactHeightChange }: AgentViewProps) {
+export function AgentView({ client, models, preferredModelId, onPreferredModelChange, onError, onOpenModels, onCompactHeightChange, initialMessages = [], onMessagesChange }: AgentViewProps) {
   const [runs, setRuns] = useState<StoredAgentRun[]>([]);
   const [rules, setRules] = useState<PermissionRule[]>([]);
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [messages, setMessages] = useState<ChatMessage[]>(initialMessages);
   const [input, setInput] = useState("");
   const [attachedImages, setAttachedImages] = useState<AttachedImage[]>([]);
   const [task, setTask] = useState<TaskKind>("general");
@@ -45,8 +48,20 @@ export function AgentView({ client, models, preferredModelId, onPreferredModelCh
   const voiceSpeechEnd = useRef<() => void>(() => {});
   const voiceSessionActive = useRef(false);
   const voiceSessionEpoch = useRef(0);
-  const voiceSubmitTimer = useRef<number | null>(null);
-  const voiceSubmitResolve = useRef<(() => void) | null>(null);
+  const [voiceDraft, setVoiceDraft] = useState<VoiceDraft>(emptyVoiceDraft);
+  const voiceDraftRef = useRef<VoiceDraft>(emptyVoiceDraft());
+  const [voiceQuestion, setVoiceQuestion] = useState("");
+  const [voiceEditing, setVoiceEditing] = useState(false);
+  const voiceEditingRef = useRef(false);
+  const voiceCaptureStarting = useRef<number | null>(null);
+  const voiceRequest = useRef<AbortController | null>(null);
+  const voiceExecuting = useRef(false);
+  const conversation = useRef<ChatMessage[]>(initialMessages);
+  const runLatest = useRef<(text: string) => Promise<void>>(async () => {});
+  const compactPanel = useRef<HTMLElement | null>(null);
+
+  const setConversation = (next: ChatMessage[]) => { conversation.current = next; setMessages(next); onMessagesChange?.(next); };
+  const updateVoiceDraft = (next: VoiceDraft) => { voiceDraftRef.current = next; setVoiceDraft(next); };
 
   const refresh = useCallback(async () => {
     try {
@@ -63,21 +78,23 @@ export function AgentView({ client, models, preferredModelId, onPreferredModelCh
 
   useEffect(() => () => {
     voiceSessionActive.current = false;
-    if (voiceSubmitTimer.current !== null) window.clearTimeout(voiceSubmitTimer.current);
-    voiceSubmitResolve.current?.();
+    voiceSessionEpoch.current += 1;
+    voiceRequest.current?.abort();
+    activeRun.current?.abort(new Error("Agent view closed"));
     void voiceCapture.current?.cancel();
   }, []);
 
   const run = async (spokenText?: string) => {
     const text = (spokenText ?? input).trim();
-    if ((!text && attachedImages.length === 0) || activeRun.current) return;
-    const nextMessages: ChatMessage[] = [...messages, { role: "user", content: text, ...(attachedImages.length ? { images: attachedImages.map(item => item.image) } : {}) }];
+    if ((!text && attachedImages.length === 0) || activeRun.current || (voiceSessionActive.current && spokenText === undefined)) return;
+    const nextMessages: ChatMessage[] = [...conversation.current, { role: "user", content: text, ...(attachedImages.length ? { images: attachedImages.map(item => item.image) } : {}) }];
     const controller = new AbortController();
     activeRun.current = controller;
     setCancelling(false);
-    setMessages(nextMessages);
+    setConversation(nextMessages);
     setInput(""); setBusy(true); setLocalError(""); setStreamingText("");
     setAllowCloud(false);
+    let runTaskId = "";
     try {
       const result = await client.requestStream({
         messages: compactImageContext(nextMessages).messages,
@@ -85,14 +102,23 @@ export function AgentView({ client, models, preferredModelId, onPreferredModelCh
         privateData: privateData || task === "private",
         allowCloud: allowCloud && task !== "private",
         ...(preferredModelId ? { preferredModelId } : {})
-      }, event => { if (event.type === "text") setStreamingText(current => current + event.text); }, controller.signal);
-      setMessages(restoreLocalImages(result.messages, nextMessages));
+      }, event => {
+        if (event.type === "text") setStreamingText(current => current + event.text);
+        else if (event.type === "task") { runTaskId = event.taskId; setCurrentTaskId(event.taskId); }
+      }, controller.signal);
+      setConversation(restoreLocalImages(result.messages, nextMessages));
       setAttachedImages([]);
       setStreamingText("");
       setCurrentTaskId(result.taskId ?? "");
       await refresh();
     } catch (reason) {
-      setMessages(messages);
+      if (runTaskId) {
+        try {
+          const history = await client.request("task.get", { id: runTaskId });
+          if (history) setConversation(restoreLocalImages(history.messages, nextMessages));
+        } catch {}
+      }
+      setConversation([...conversation.current, { role: "assistant", content: "The task was interrupted. Some earlier actions may already have completed; inspect the current app before continuing and do not repeat completed actions automatically." }]);
       if (controller.signal.aborted) {
         setStreamingText(""); setLocalError(""); await refresh();
         return;
@@ -102,18 +128,20 @@ export function AgentView({ client, models, preferredModelId, onPreferredModelCh
     } finally { if (activeRun.current === controller) activeRun.current = null; setBusy(false); setCancelling(false); }
   };
 
+  runLatest.current = run;
+
   const startVoiceCapture = async (epoch: number) => {
-    if (!voiceSessionActive.current || epoch !== voiceSessionEpoch.current) return;
+    if (!voiceSessionActive.current || epoch !== voiceSessionEpoch.current || voiceCapture.current || voiceCaptureStarting.current === epoch || voiceRequest.current || voiceExecuting.current || activeRun.current || voiceEditingRef.current) return;
+    voiceCaptureStarting.current = epoch;
     setVoiceBusy(true);
     try {
       const capture = await startLocalVoiceCapture(() => voiceSpeechEnd.current());
-      if (!voiceSessionActive.current || epoch !== voiceSessionEpoch.current) {
+      if (!voiceSessionActive.current || epoch !== voiceSessionEpoch.current || voiceEditingRef.current) {
         await capture.cancel();
         return;
       }
       voiceCapture.current = capture;
       setVoiceListening(true);
-      setVoiceTranscript("");
     } catch (reason) {
       if (epoch === voiceSessionEpoch.current) {
         voiceSessionActive.current = false;
@@ -121,77 +149,134 @@ export function AgentView({ client, models, preferredModelId, onPreferredModelCh
         setVoiceListening(false);
         setLocalError(reason instanceof Error ? reason.message : String(reason));
       }
-    } finally { if (epoch === voiceSessionEpoch.current) setVoiceBusy(false); }
+    } finally {
+      if (voiceCaptureStarting.current === epoch) voiceCaptureStarting.current = null;
+      if (epoch === voiceSessionEpoch.current) setVoiceBusy(false);
+    }
+  };
+
+  const resetVoiceInput = async () => {
+    const epoch = ++voiceSessionEpoch.current;
+    voiceRequest.current?.abort();
+    voiceRequest.current = null;
+    const capture = voiceCapture.current;
+    voiceCapture.current = null;
+    setVoiceListening(false);
+    setVoiceTranscribing(false);
+    setVoiceBusy(false);
+    await capture?.cancel().catch(() => undefined);
+    return epoch;
+  };
+
+  const restartVoiceDraft = async (next: VoiceDraft, editing = false) => {
+    updateVoiceDraft(next);
+    voiceEditingRef.current = editing;
+    setVoiceEditing(editing);
+    setVoiceQuestion("");
+    setVoiceTranscript("");
+    setLocalError("");
+    const epoch = await resetVoiceInput();
+    if (!editing) await startVoiceCapture(epoch);
   };
 
   const stopVoiceSession = async () => {
     voiceSessionActive.current = false;
-    voiceSessionEpoch.current += 1;
     setVoiceSessionOn(false);
-    setVoiceListening(false);
-    setVoiceTranscribing(false);
-    setVoiceBusy(false);
+    updateVoiceDraft(emptyVoiceDraft());
+    voiceEditingRef.current = false;
+    setVoiceEditing(false);
+    setVoiceQuestion("");
     setVoiceTranscript("");
-    if (voiceSubmitTimer.current !== null) {
-      window.clearTimeout(voiceSubmitTimer.current);
-      voiceSubmitTimer.current = null;
-    }
-    voiceSubmitResolve.current?.();
-    voiceSubmitResolve.current = null;
-    const capture = voiceCapture.current;
-    voiceCapture.current = null;
-    await capture?.cancel().catch(() => undefined);
+    await resetVoiceInput();
   };
 
   const startVoiceSession = async () => {
-    if (busy || voiceBusy || models.length === 0) return;
+    if (activeRun.current || voiceSessionActive.current || models.length === 0) return;
     const epoch = ++voiceSessionEpoch.current;
     voiceSessionActive.current = true;
     setVoiceSessionOn(true);
+    updateVoiceDraft(emptyVoiceDraft());
     setLocalError("");
     await startVoiceCapture(epoch);
+  };
+
+  const executeVoiceCommand = async (text: string) => {
+    if (voiceExecuting.current || activeRun.current || !voiceSessionActive.current || !text.trim()) return;
+    voiceExecuting.current = true;
+    updateVoiceDraft(emptyVoiceDraft());
+    setVoiceTranscript("");
+    setVoiceQuestion("");
+    const epoch = await resetVoiceInput();
+    try {
+      if (!voiceSessionActive.current || epoch !== voiceSessionEpoch.current) return;
+      setVoiceBusy(true);
+      await runLatest.current(text);
+    } finally {
+      voiceExecuting.current = false;
+      if (epoch === voiceSessionEpoch.current) {
+        setVoiceBusy(false);
+        await startVoiceCapture(epoch);
+      }
+    }
+  };
+
+  const confirmVoiceDraft = async () => {
+    const draft = voiceDraftRef.current;
+    if (draft.phase === "confirm" && !voiceEditingRef.current) await executeVoiceCommand(draft.text);
+  };
+
+  const suggestVoiceCorrection = async () => {
+    const draft = voiceDraftRef.current;
+    if (!draft.text || activeRun.current || voiceExecuting.current) return;
+    const epoch = await resetVoiceInput();
+    if (!voiceSessionActive.current || epoch !== voiceSessionEpoch.current) return;
+    const controller = new AbortController();
+    voiceRequest.current = controller;
+    setVoiceBusy(true);
+    try {
+      const result = await client.request("voice.suggest", { transcript: draft.text, ...(preferredModelId ? { preferredModelId } : {}) }, controller.signal);
+      if (epoch !== voiceSessionEpoch.current || !voiceSessionActive.current) return;
+      updateVoiceDraft({ ...draft, phase: "confirm", text: result.suggestion });
+      setVoiceQuestion(result.question);
+    } catch (reason) {
+      if (epoch === voiceSessionEpoch.current && !controller.signal.aborted) setLocalError(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      if (voiceRequest.current === controller) voiceRequest.current = null;
+      if (epoch === voiceSessionEpoch.current) { setVoiceBusy(false); await startVoiceCapture(epoch); }
+    }
   };
 
   const finishVoiceSegment = async () => {
     const epoch = voiceSessionEpoch.current;
     const capture = voiceCapture.current;
-    if (!voiceSessionActive.current || !capture) return;
+    if (!voiceSessionActive.current || !capture || voiceEditingRef.current) return;
     voiceCapture.current = null;
+    const controller = new AbortController();
+    voiceRequest.current = controller;
     setVoiceListening(false);
     setVoiceBusy(true);
     setVoiceTranscribing(true);
-    setVoiceTranscript("Transcribing locally…");
     try {
       const audioBase64 = await capture.stop();
       if (!voiceSessionActive.current || epoch !== voiceSessionEpoch.current) return;
-      const transcript = (await client.request("voice.transcribe", { audioBase64 })).trim();
+      const transcript = (await client.request("voice.transcribe", { audioBase64 }, controller.signal)).trim();
       if (!voiceSessionActive.current || epoch !== voiceSessionEpoch.current) return;
-      if (!transcript) {
-        setVoiceTranscript("");
-        return;
-      }
-      setVoiceTranscript(transcript);
+      setLocalError("");
+      const next = receiveVoiceTranscript(voiceDraftRef.current, transcript);
+      updateVoiceDraft(next.draft);
+      setVoiceTranscript(next.draft.phase === "command" ? "" : transcript);
+      setVoiceQuestion("");
       setVoiceTranscribing(false);
-      await new Promise<void>(resolve => {
-        voiceSubmitResolve.current = resolve;
-        voiceSubmitTimer.current = window.setTimeout(() => {
-          voiceSubmitTimer.current = null;
-          voiceSubmitResolve.current = null;
-          resolve();
-        }, 2_000);
-      });
-      if (!voiceSessionActive.current || epoch !== voiceSessionEpoch.current) return;
-      await run(transcript);
-      if (voiceSessionActive.current && epoch === voiceSessionEpoch.current) setVoiceTranscript("");
+      voiceRequest.current = null;
+      if (next.command) await executeVoiceCommand(next.command);
     } catch (reason) {
-      if (voiceSessionActive.current && epoch === voiceSessionEpoch.current) {
-        setLocalError(reason instanceof Error ? reason.message : String(reason));
-      }
+      if (voiceSessionActive.current && epoch === voiceSessionEpoch.current && !controller.signal.aborted) setLocalError(reason instanceof Error ? reason.message : String(reason));
     } finally {
+      if (voiceRequest.current === controller) voiceRequest.current = null;
       if (epoch === voiceSessionEpoch.current) {
         setVoiceTranscribing(false);
         setVoiceBusy(false);
-        if (voiceSessionActive.current) await startVoiceCapture(epoch);
+        await startVoiceCapture(epoch);
       }
     }
   };
@@ -204,20 +289,22 @@ export function AgentView({ client, models, preferredModelId, onPreferredModelCh
   voiceSpeechEnd.current = () => { void finishVoiceSegment(); };
 
   const openRun = async (id: string) => {
+    if (activeRun.current || voiceSessionActive.current) return;
     try {
       const history = await client.request("task.get", { id });
       if (!history) return;
       const typed = history as AgentRunHistory;
-      setMessages(typed.messages);
+      setConversation(typed.messages);
       setCurrentTaskId(id);
       setLocalError("");
     } catch (reason) { setLocalError(reason instanceof Error ? reason.message : String(reason)); }
   };
 
   const deleteRun = async (id: string) => {
+    if (activeRun.current || voiceSessionActive.current) return;
     try {
       await client.request("task.delete", { id });
-      if (currentTaskId === id) { setCurrentTaskId(""); setMessages([]); }
+      if (currentTaskId === id) { setCurrentTaskId(""); setConversation([]); }
       await refresh();
     } catch (reason) { setLocalError(reason instanceof Error ? reason.message : String(reason)); }
   };
@@ -242,31 +329,53 @@ export function AgentView({ client, models, preferredModelId, onPreferredModelCh
     } catch (reason) { setLocalError(reason instanceof Error ? reason.message : String(reason)); }
   };
 
-  const newChat = () => { if (busy) return; setMessages([]); setAttachedImages([]); setCurrentTaskId(""); setLocalError(""); setStreamingText(""); };
+  const newChat = () => { if (activeRun.current) return; void stopVoiceSession(); setConversation([]); setAttachedImages([]); setCurrentTaskId(""); setLocalError(""); setStreamingText(""); };
 
-  const compactText = input || voiceTranscript || (busy ? "Working…" : "");
+  const compactText = voiceSessionOn ? voiceDraft.text || (voiceTranscribing ? "Transcribing locally…" : busy ? "Working…" : "") : input;
   const compactRows = Math.min(5, Math.max(1, compactText.split("\n").reduce((count, line) => count + Math.max(1, Math.ceil(line.length / 43)), 0)));
   useEffect(() => {
-    onCompactHeightChange(116 + (compactRows - 1) * 18 + (localError ? 24 : 0));
-  }, [compactRows, localError, onCompactHeightChange]);
+    const panel = compactPanel.current;
+    if (!panel) return;
+    const resize = () => onCompactHeightChange(Math.max(116, Math.ceil(panel.getBoundingClientRect().height) + 22));
+    const observer = new ResizeObserver(resize);
+    observer.observe(panel);
+    resize();
+    return () => observer.disconnect();
+  }, [onCompactHeightChange]);
 
   return <div className="agent-page">
-    <section className="compact-float">
+    <section className="compact-float" ref={compactPanel}>
       <div className="compact-orb-row" title="Drag the logo to move BatonAI" onMouseDown={event => {
         if ((event.target as HTMLElement).closest("button")) return;
         void getCurrentWindow().startDragging().catch(reason => onError(reason instanceof Error ? reason.message : String(reason)));
       }}>
         <span className={`compact-orb ${voiceListening ? "listening" : busy || voiceTranscribing || voiceBusy ? "working" : ""}`} aria-label={voiceListening ? "Listening" : busy || voiceTranscribing ? "BatonAI is working" : "BatonAI ready"}>✦</span>
-        <button className="compact-settings" onClick={onOpenModels} title="Settings" aria-label="Open AI Models">⚙</button>
+        <button className="compact-settings" disabled={busy} onClick={onOpenModels} title="Settings" aria-label="Open AI Models">⚙</button>
       </div>
       <div className="compact-command">
-        <textarea value={compactText} onChange={event => { setInput(event.target.value); setVoiceTranscript(""); }} onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); void run(); } }} placeholder={voiceListening ? "Listening… pause to run" : voiceTranscribing ? "Transcribing locally…" : "Say a command…"} rows={compactRows} disabled={busy || voiceListening || voiceBusy || models.length === 0} aria-label="Command for BatonAI" />
+        <textarea value={compactText} onChange={event => { setInput(event.target.value); setVoiceTranscript(""); }} onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); void run(); } }} placeholder={voiceListening ? voiceDraft.phase === "command" ? "Listening… pause to review" : "Listening for your confirmation…" : voiceTranscribing ? "Transcribing locally…" : "Say a command…"} rows={compactRows} disabled={busy || voiceSessionOn || voiceBusy || models.length === 0} aria-label="Command for BatonAI" />
         <div className="compact-command-actions">
           <button className={`compact-action mic ${voiceSessionOn ? "active" : ""}`} onClick={toggleVoiceSession} disabled={!voiceSessionOn && (busy || voiceBusy || models.length === 0)} title={voiceSessionOn ? "Stop voice conversation" : "Start hands-free voice conversation"} aria-label={voiceSessionOn ? "Stop voice conversation" : "Start voice conversation"}>{voiceSessionOn ? "■" : "●"}</button>
           <button className={`compact-action cloud ${allowCloud ? "enabled" : ""}`} onClick={() => setAllowCloud(current => !current)} disabled={busy} title="Allow cloud models for the next task" aria-label={allowCloud ? "Cloud models allowed for next task" : "Cloud models off"}>◇</button>
-          {busy ? <button className="compact-action stop" onClick={() => { setCancelling(true); activeRun.current?.abort(new Error("Stopped by user")); }} title={cancelling ? "Stopping task" : "Stop task"} aria-label="Stop task">×</button> : <button className="compact-action send" onClick={() => void run()} disabled={voiceListening || voiceBusy || !input.trim() || models.length === 0} title="Run command" aria-label="Run command">↑</button>}
+          {busy ? <button className="compact-action stop" onClick={() => { setCancelling(true); activeRun.current?.abort(new Error("Stopped by user")); }} title={cancelling ? "Stopping task" : "Stop task"} aria-label="Stop task">×</button> : <button className="compact-action send" onClick={() => void run()} disabled={voiceSessionOn || voiceBusy || !input.trim() || models.length === 0} title="Run command" aria-label="Run command">↑</button>}
         </div>
       </div>
+      {voiceSessionOn && !busy && <div className="voice-dialogue" role="group" aria-label="Review voice command">
+        <p role="status">{voiceTranscribing ? "Transcribing locally…" : voiceDraftPrompt(voiceDraft)}</p>
+        {voiceQuestion && <p className="voice-question">Local suggestion: {voiceQuestion}</p>}
+        {voiceDraft.heard && voiceDraft.heard !== voiceDraft.text && <p className="voice-heard">Originally heard: {voiceDraft.heard}</p>}
+        {voiceEditing ? <>
+          <textarea aria-label="Edit recognized command" rows={3} maxLength={4000} value={voiceDraft.text} onChange={event => updateVoiceDraft({ ...voiceDraftRef.current, phase: "confirm", text: event.target.value })} />
+          <button onClick={() => void restartVoiceDraft({ ...voiceDraftRef.current, phase: "confirm" })} disabled={!voiceDraft.text.trim()}>Review edited command</button>
+        </> : voiceDraft.text && <div className="voice-review-actions">
+          <button onClick={() => void confirmVoiceDraft()} disabled={voiceBusy || voiceDraft.phase !== "confirm"}>Yes</button>
+          <button onClick={() => void restartVoiceDraft({ ...voiceDraftRef.current, phase: "revise" })} disabled={voiceBusy || voiceDraft.phase === "revise"}>No</button>
+          <button onClick={() => void restartVoiceDraft(emptyVoiceDraft())}>Repeat</button>
+          <button onClick={() => void restartVoiceDraft(emptyVoiceDraft())}>Cancel</button>
+          <button onClick={() => void restartVoiceDraft(voiceDraftRef.current, true)} disabled={voiceBusy}>Edit text</button>
+          <button onClick={() => void suggestVoiceCorrection()} disabled={voiceBusy}>Suggest correction locally</button>
+        </div>}
+      </div>}
       {localError && <div className="compact-error" role="alert">{localError}</div>}
     </section>
     <section className="page-heading agent-heading"><div><div className="eyebrow">PROVIDER-INDEPENDENT EXECUTION</div><h1>Agent</h1><p>Each tool call pauses for your permission unless you saved a rule.</p></div>{busy ? <button className="secondary-button stop-button" disabled={cancelling} onClick={() => { setCancelling(true); activeRun.current?.abort(new Error("Stopped by user")); }}>{cancelling ? "Stopping…" : "■ Stop task"}</button> : <button className="secondary-button" onClick={newChat}>＋ New task</button>}</section>
@@ -294,10 +403,10 @@ export function AgentView({ client, models, preferredModelId, onPreferredModelCh
         </div>
 
         <div className="chat-composer">
-          {(voiceSessionOn || voiceListening || voiceBusy) && <div className="voice-session-status"><span className="voice-live-dot" /><strong>{voiceTranscribing ? "Local transcription" : voiceSessionOn ? "Voice conversation active" : "Listening in English"}</strong><span>{voiceTranscript || "Speak naturally; pause to send each command."}</span></div>}
+          {(voiceSessionOn || voiceListening || voiceBusy) && <div className="voice-session-status"><span className="voice-live-dot" /><strong>{voiceTranscribing ? "Local transcription" : voiceSessionOn ? "Voice confirmation active" : "Listening"}</strong><span>{voiceTranscript || voiceDraftPrompt(voiceDraft)}</span></div>}
           {attachedImages.length > 0 && <div className="attachment-list">{attachedImages.map((item, index) => <div className="attachment-chip" key={`${item.name}-${index}`}><img src={`data:${item.image.mediaType};base64,${item.image.data}`} alt="" /><span>{item.name}</span><button onClick={() => setAttachedImages(current => current.filter((_, itemIndex) => itemIndex !== index))} title={`Remove ${item.name}`}>×</button></div>)}</div>}
-          <textarea value={input} onChange={event => setInput(event.target.value)} onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); void run(); } }} placeholder="Message BatonAI…" rows={2} disabled={busy || voiceListening || voiceBusy || models.length === 0} />
-          <div className="composer-bottom"><div className="composer-actions"><label className="attach-button">＋ Image<input type="file" accept="image/png,image/jpeg,image/webp" multiple onChange={event => { void attachFiles(event.target.files); event.target.value = ""; }} disabled={busy || voiceListening || voiceBusy || models.length === 0} /></label><button className={`voice-session-button ${voiceSessionOn ? "active" : ""}`} onClick={toggleVoiceSession} disabled={!voiceSessionOn && (busy || voiceBusy || models.length === 0)} aria-pressed={voiceSessionOn}>{voiceBusy ? voiceTranscribing ? "Transcribing…" : "Starting…" : voiceSessionOn ? "■ Stop voice conversation" : "🎙 Start voice conversation"}</button><div className="privacy-controls"><label className="toggle-label"><input type="checkbox" checked={privateData || task === "private"} onChange={event => { setPrivateData(event.target.checked); if (event.target.checked) setAllowCloud(false); }} disabled={task === "private"} /><span className="toggle-track" /><span>Keep this task local</span></label><label className="toggle-label cloud-toggle"><input type="checkbox" checked={allowCloud} onChange={event => setAllowCloud(event.target.checked)} disabled={privateData || task === "private"} /><span className="toggle-track" /><span>Allow cloud models</span></label></div></div><button className="send-button" onClick={() => void run()} disabled={busy || voiceListening || voiceBusy || (!input.trim() && attachedImages.length === 0) || models.length === 0} title="Run task">{busy ? "…" : "↑"}</button></div>
+          <textarea value={input} onChange={event => setInput(event.target.value)} onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); void run(); } }} placeholder="Message BatonAI…" rows={2} disabled={busy || voiceSessionOn || voiceBusy || models.length === 0} />
+          <div className="composer-bottom"><div className="composer-actions"><label className="attach-button">＋ Image<input type="file" accept="image/png,image/jpeg,image/webp" multiple onChange={event => { void attachFiles(event.target.files); event.target.value = ""; }} disabled={busy || voiceSessionOn || voiceBusy || models.length === 0} /></label><button className={`voice-session-button ${voiceSessionOn ? "active" : ""}`} onClick={toggleVoiceSession} disabled={!voiceSessionOn && (busy || voiceBusy || models.length === 0)} aria-pressed={voiceSessionOn}>{voiceBusy ? voiceTranscribing ? "Transcribing…" : "Starting…" : voiceSessionOn ? "■ Stop voice conversation" : "🎙 Start voice conversation"}</button><div className="privacy-controls"><label className="toggle-label"><input type="checkbox" checked={privateData || task === "private"} onChange={event => { setPrivateData(event.target.checked); if (event.target.checked) setAllowCloud(false); }} disabled={task === "private"} /><span className="toggle-track" /><span>Keep this task local</span></label><label className="toggle-label cloud-toggle"><input type="checkbox" checked={allowCloud} onChange={event => setAllowCloud(event.target.checked)} disabled={privateData || task === "private"} /><span className="toggle-track" /><span>Allow cloud models</span></label></div></div><button className="send-button" onClick={() => void run()} disabled={busy || voiceSessionOn || voiceBusy || (!input.trim() && attachedImages.length === 0) || models.length === 0} title="Run task">{busy ? "…" : "↑"}</button></div>
         </div>
         <div className="chat-footnote">Cloud is off unless you enable it. Private tasks are pinned to a verified loopback model.</div>
       </section>
