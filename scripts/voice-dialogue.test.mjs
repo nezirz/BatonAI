@@ -193,17 +193,17 @@ test("desktop tool follow-ups disable hidden reasoning and finish without an ext
   assert.equal(requests.length, 2);
 });
 
-for (const [command, verificationOnly] of [["Click on Song Queen Bohemian Rhapsody", true], ["Click the first video.", true], ["Click the video and then open another tab", false], ["Click one video, click another video", false], ["Click both videos", false], ["Click the login button", false]]) for (const mode of ["run", "stream"]) {
-  test(`${mode}: post-click verification is bounded without cutting off compound tasks: ${command}`, async () => {
+for (const [command, verificationOnly] of [["Click on Song Queen Bohemian Rhapsody", true], ["Click the first video.", true], ["Click the video and then open another tab", false], ["Click one video, click another video", false], ["Click both videos", false], ["Click the login button", false]]) for (const mode of ["run", "stream"]) for (const observation of ["desktop_screenshot", "desktop_browser_read"]) {
+  test(`${mode}: ${observation} verification is bounded without cutting off compound tasks: ${command}`, async () => {
     const requests = [];
     const selection = { model: { id: "local", provider: "ollama" } };
     const router = { chat: async request => {
       requests.push(request);
-      const tool = requests.length === 1 ? "desktop_click_at" : requests.length === 2 ? "desktop_screenshot" : requests.length === 3 && mode === "stream" && command.endsWith(".") ? "desktop_click_at" : undefined;
+      const tool = requests.length === 1 ? "desktop_click_at" : requests.length === 2 ? observation : requests.length === 3 && mode === "stream" && command.endsWith(".") ? "desktop_click_at" : undefined;
       return { selection, response: { model: "local", content: tool ? "" : "Done.", toolCalls: tool ? [{ id: String(requests.length), name: tool, arguments: {} }] : [] } };
     } };
     const tools = { definitions: () => [{ name: "desktop_click_at", description: "click", inputSchema: {} }], execute: async name => name === "desktop_screenshot"
-      ? { type: "agent-image-result", caption: "fresh verification screenshot", mediaType: "image/jpeg", data: "new-screen" } : "Mouse click dispatched" };
+      ? { type: "agent-image-result", caption: "fresh verification screenshot", mediaType: "image/jpeg", data: "new-screen" } : name === "desktop_browser_read" ? { url: "https://www.youtube.com/watch?v=sample", media: [{ paused: false, readyState: 4 }] } : "Mouse click dispatched" };
     router.stream = async function* (request) {
       const { response } = await router.chat(request);
       if (response.content) yield { selection, chunk: { type: "text", text: response.content } };
@@ -218,10 +218,74 @@ for (const [command, verificationOnly] of [["Click on Song Queen Bohemian Rhapso
       assert.equal(requests[2].tools, undefined);
       assert.equal(requests[2].reasoning, "disabled");
       assert.match(requests[2].messages.at(-1).content, /Verify only/);
+      assert.equal(requests[2].signal.aborted, false);
     } else {
+      assert.equal(requests[2].signal, undefined);
       assert.equal(requests[2].maxTokens, undefined);
       assert.equal(requests[2].tools.length, 1);
     }
+  });
+}
+
+for (const failedTool of ["desktop_click_at", "desktop_browser_read"]) {
+  test(`failed ${failedTool} does not enter final-only verification`, async () => {
+    const requests = [];
+    const selection = { model: { id: "local", provider: "ollama" } };
+    const router = { chat: async request => {
+      requests.push(request);
+      return { selection, response: { model: "local", content: "", toolCalls: requests.length <= 2 ? [{ id: String(requests.length), name: requests.length === 1 ? "desktop_click_at" : "desktop_browser_read", arguments: {} }] : [] } };
+    } };
+    const tools = { definitions: () => [{ name: "desktop_browser_read" }], execute: async name => name === failedTool ? { error: "denied", url: "https://example.com" } : { url: "https://example.com" } };
+    await new AgentEngine(router, tools).run({ messages: [{ role: "user", content: "Click the first video" }], authorizeTool: async () => true });
+    assert.equal(requests[2].maxTokens, undefined);
+    assert.equal(requests[2].tools.length, 1);
+    assert.equal(requests[2].signal, undefined);
+  });
+}
+
+for (const mode of ["run", "stream"]) for (const cancel of [false, true]) {
+  test(`${mode}: slow final media verification ${cancel ? "preserves user cancellation" : "aborts within three seconds without claiming playback"}`, { timeout: 6000 }, async () => {
+    const controller = new AbortController();
+    const selection = { model: { id: "cloud", provider: "compatible" } };
+    let calls = 0;
+    let verificationSignal;
+    const events = [];
+    const stored = [];
+    let status;
+    const history = { start: () => "slow-verification", recordModel() {}, recordPermission() {}, appendMessage(_id, message) { stored.push(message); }, complete() { status = "completed"; }, cancel() { status = "cancelled"; }, fail() { status = "failed"; } };
+    const router = { chat: async request => {
+      calls++;
+      if (calls <= 2) return { selection, response: { model: "cloud", content: "", toolCalls: [{ id: String(calls), name: calls === 1 ? "desktop_click_at" : "desktop_screenshot", arguments: {} }] } };
+      verificationSignal = request.signal;
+      assert.ok(verificationSignal instanceof AbortSignal, "Final verification needs a cancellation deadline");
+      if (cancel) queueMicrotask(() => controller.abort(new Error("User cancelled verification")));
+      await new Promise((resolve, reject) => {
+        if (request.signal.aborted) reject(request.signal.reason);
+        else request.signal.addEventListener("abort", () => reject(request.signal.reason), { once: true });
+      });
+    } };
+    router.stream = async function* (request) {
+      if (calls === 2) yield { selection, chunk: { type: "text", text: "Playback confirmed" } };
+      const { response } = await router.chat(request);
+      for (const call of response.toolCalls) yield { selection, chunk: { type: "tool-call-delta", index: 0, id: call.id, name: call.name, argumentsDelta: "{}" } };
+      yield { selection, chunk: { type: "done" } };
+    };
+    const tools = { definitions: () => [], execute: async name => name === "desktop_screenshot"
+      ? { type: "agent-image-result", caption: "fresh screenshot", mediaType: "image/jpeg", data: "image" } : "Mouse click dispatched" };
+    const pending = new AgentEngine(router, tools, history)[mode]({ messages: [{ role: "user", content: "Click the first video" }], authorizeTool: async () => true, signal: controller.signal }, event => events.push(event));
+    if (cancel) {
+      await assert.rejects(pending, /User cancelled verification/);
+      assert.equal(status, "cancelled");
+    } else {
+      const result = await pending;
+      assert.match(result.response.content, /click was sent.*could not verify/i);
+      assert.equal(status, "completed");
+      assert.equal(stored.at(-1).content, result.response.content);
+      assert.equal(controller.signal.aborted, false);
+    }
+    assert.equal(verificationSignal.aborted, true);
+    assert.equal(calls, 3);
+    assert.ok(!events.some(event => event.text?.includes("Playback confirmed")));
   });
 }
 
