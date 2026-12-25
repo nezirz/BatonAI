@@ -48,6 +48,10 @@ The first desktop target is macOS, matching the Keychain-backed credential store
 5. Provider-specific wire formats stay in provider adapters. Agent and tool code use shared types only.
 6. Add one implementation for a responsibility. Extend its existing owner instead of introducing a parallel manager, router, or agent loop.
 
+### Visible browser controls
+
+The fixed page adapter checks reachability through open shadow roots and same-origin frames. Label queries filter before the 200-control cap and return a shorter page excerpt. Recheck document identity, frame path, position, value and hit targets at action time. The text budget reserves the latest user instruction when it fits and summarizes large browser observations with complete references. The original tool messages stay in history. Terminal always requires individual approval and the agent stops after two consecutive rounds containing only duplicate Terminal calls.
+
 ## Next slice
 
 Add local text-to-speech for agent responses and consider a visible voice-session duration indicator.

@@ -15,13 +15,14 @@ export class PermissionManager {
 
   readonly authorize: ToolPermission = async (toolName, input) => {
     const rule = this.history.permissionRule(toolName);
-    if (rule === "allow") return true;
+    const once = toolName === "desktop_terminal_run";
+    if (!once && rule === "allow") return true;
     if (rule === "deny") return false;
 
     const decision = await this.prompt(toolName, input);
     if (decision.remember === "allow" && !decision.allowed) throw new Error("Cannot save an allow rule for a denied tool call");
     if (decision.remember === "deny" && decision.allowed) throw new Error("Cannot save a deny rule for an allowed tool call");
-    if (decision.remember) this.history.setPermissionRule(toolName, decision.remember);
+    if (decision.remember && !(once && decision.remember === "allow")) this.history.setPermissionRule(toolName, decision.remember);
     return decision.allowed;
   };
 }

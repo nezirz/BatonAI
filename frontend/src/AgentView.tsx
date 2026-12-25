@@ -37,6 +37,12 @@ export function AgentView({ client, models, preferredModelId, onPreferredModelCh
   const [cancelling, setCancelling] = useState(false);
   const activeRun = useRef<AbortController | null>(null);
   const [streamingText, setStreamingText] = useState("");
+  const [outcome, setOutcome] = useState("");
+  useEffect(() => {
+    if (!outcome) return;
+    const timer = window.setTimeout(() => setOutcome(""), 8000);
+    return () => window.clearTimeout(timer);
+  }, [outcome]);
   const [localError, setLocalError] = useState("");
   const [voiceListening, setVoiceListening] = useState(false);
   const [voiceBusy, setVoiceBusy] = useState(false);
@@ -90,6 +96,7 @@ export function AgentView({ client, models, preferredModelId, onPreferredModelCh
     const nextMessages: ChatMessage[] = [...conversation.current, { role: "user", content: text, ...(attachedImages.length ? { images: attachedImages.map(item => item.image) } : {}) }];
     const controller = new AbortController();
     activeRun.current = controller;
+    setOutcome("");
     setCancelling(false);
     setConversation(nextMessages);
     setInput(""); setBusy(true); setLocalError(""); setStreamingText("");
@@ -107,6 +114,7 @@ export function AgentView({ client, models, preferredModelId, onPreferredModelCh
         else if (event.type === "task") { runTaskId = event.taskId; setCurrentTaskId(event.taskId); }
       }, controller.signal);
       setConversation(restoreLocalImages(result.messages, nextMessages));
+      setOutcome(result.response.content.trim());
       setAttachedImages([]);
       setStreamingText("");
       setCurrentTaskId(result.taskId ?? "");
@@ -376,6 +384,8 @@ export function AgentView({ client, models, preferredModelId, onPreferredModelCh
           <button onClick={() => void suggestVoiceCorrection()} disabled={voiceBusy}>Suggest correction locally</button>
         </div>}
       </div>}
+      {outcome && !localError && !voiceDraft.text && !voiceTranscribing && !input &&
+        <div className="compact-outcome" role="status">{outcome}</div>}
       {localError && <div className="compact-error" role="alert">{localError}</div>}
     </section>
     <section className="page-heading agent-heading"><div><div className="eyebrow">PROVIDER-INDEPENDENT EXECUTION</div><h1>Agent</h1><p>Each tool call pauses for your permission unless you saved a rule.</p></div>{busy ? <button className="secondary-button stop-button" disabled={cancelling} onClick={() => { setCancelling(true); activeRun.current?.abort(new Error("Stopped by user")); }}>{cancelling ? "Stopping…" : "■ Stop task"}</button> : <button className="secondary-button" onClick={newChat}>＋ New task</button>}</section>

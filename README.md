@@ -62,6 +62,14 @@ In **AI Models**, select Anthropic or OpenAI, enter its base URL and API key, th
 
 For LM Studio, vLLM, or another OpenAI-compatible server, select **OpenAI compatible** and use that server's OpenAI-style `/v1` endpoint. Mark it local only when it is a trusted loopback endpoint; otherwise BatonAI treats it as cloud.
 
+### Controlling the visible browser by voice
+
+1. Say “In Brave, fill the Search field with jazz piano.” Confirm the transcript with **yes**. Check the field and page in the tool prompt.
+2. Say “Click the Search button.” Confirm again. BatonAI can read the updated controls before the click. The agent reply appears briefly under the command bar.
+3. If several controls have the same name, include a location or label. Scroll the control into view if needed.
+
+BatonAI can look inside open shadow roots and same-origin frames. Other sites embedded in a page, closed shadow roots and custom canvas controls may require Accessibility or a screenshot. A click alone does not confirm that the site accepted an action.
+
 ### Images, browser, and desktop tools
 
 - Attach PNG, JPEG, or WebP images in Agent. Each message accepts up to 4 MiB total and needs an eligible vision model.

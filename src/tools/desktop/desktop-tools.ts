@@ -32,10 +32,13 @@ export function createDesktopTools(session: DesktopSession): AgentTool[] {
     },
     {
       name: "desktop_browser_read",
-      description: "Read the actual active page in the selected visible Safari/Brave/Chrome/Edge window, not a separate browser. Returns URL, page text, media playback state, and visible control references with labels, placeholders, link destinations, page-viewport rectangles (not desktop screenshot coordinates), and visual order. For 'first video', choose the first visible video-result link in that list, not a navigation/channel/filter link. Use before desktop_browser_fill or desktop_browser_click. Requires the browser's existing Apple Events JavaScript permission; never enable it automatically. If unavailable, use desktop_read and desktop_fill or a screenshot.",
-      inputSchema: { type: "object", properties: { application: { type: "string" }, window: { type: "string", description: "Exact observed window title; omit to resolve the main non-floating window" } }, additionalProperties: false },
+      description: "Inspect the current visible Safari, Brave, Chrome or Edge page. Use query for a known label or placeholder, omit for discovery. Returns viewport controls with references, destinations and visualOrder. Use fresh references for fill and click. For videos use result links in visual order. If Apple Events JavaScript is unavailable use desktop_read or screenshot. Never change permissions.",
+      inputSchema: { type: "object", properties: {
+        application: { type: "string" }, window: { type: "string", description: "Exact observed title. Omit for the main window." },
+        query: { type: "string", maxLength: 200, description: "Optional substring of a label, placeholder or role, such as Search. Omit to see other controls." }
+      }, additionalProperties: false },
       prepare: (input, signal) => session.prepare(optionalString(input.application, "application"), optionalString(input.window, "window"), signal),
-      execute: (_input, signal) => session.readBrowser(signal)
+      execute: (input, signal) => session.readBrowser(signal, optionalString(input.query, "query"))
     },
     {
       name: "desktop_browser_fill",

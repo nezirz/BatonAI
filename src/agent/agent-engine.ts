@@ -30,6 +30,7 @@ export class AgentEngine {
     const maxRounds = options.maxToolRounds ?? 32;
     const taskId = this.history?.start({ task: options.task, privateData: options.privateData, allowCloud: options.allowCloud }, messages);
     const terminalCommandResults = new Map<string, unknown>();
+    let repeatedRounds = 0;
     let automation = false;
     const command = (messages.filter(message => message.role === "user" && !message.name).at(-1)?.content ?? "").trim().replace(/[.!?]+$/, "");
     const clickTarget = command.replace(/^(?:please\s+)?(?:click|tap)\b/i, "");
@@ -80,14 +81,16 @@ export class AgentEngine {
         onEvent?.({ type: "round", round: round + 1 });
         if (round === maxRounds) throw new Error(`Agent exceeded ${maxRounds} tool rounds`);
         const imageMessages: ChatMessage[] = [];
+        let onlyRepeatedCommands = true;
         for (const call of response.toolCalls) {
           throwIfAborted(options.signal);
           if (call.name.startsWith("desktop_") || call.name.startsWith("browser_")) automation = true;
           let result: unknown;
           const terminalCommand = call.name === "desktop_terminal_run" && typeof call.arguments.command === "string" ? call.arguments.command.trim() : undefined;
           if (terminalCommand !== undefined && terminalCommandResults.has(terminalCommand)) {
-            result = { duplicateSuppressed: true, message: "This exact Terminal command was already sent once during the current task. Do not send it again; inspect the existing Terminal result." };
+            result = { duplicateSuppressed: true, previousResult: terminalCommandResults.get(terminalCommand), message: "Already attempted. Do not retry." };
           } else {
+            onlyRepeatedCommands = false;
             const authorize: ToolPermission = async (toolName, input) => {
               try {
                 const allowed = await options.authorizeTool(toolName, input);
@@ -115,6 +118,19 @@ export class AgentEngine {
             const imageMessage = { role: "user" as const, name: call.name, content: imageResult.caption, images: [{ mediaType: imageResult.mediaType, data: imageResult.data }] };
             imageMessages.push(imageMessage);
           }
+        }
+        repeatedRounds = onlyRepeatedCommands ? repeatedRounds + 1 : 0;
+        if (repeatedRounds >= 2) {
+          const content = "I stopped a repeated Terminal request. Check the first result.";
+          const final = { model: selection.model.id, content, toolCalls: [] };
+          const message = { role: "assistant" as const, content };
+          messages.push(message);
+          if (taskId) {
+            this.history?.appendMessage(taskId, message);
+            this.history?.complete(taskId);
+          }
+          onEvent?.({ type: "text", text: content });
+          return { response: final, messages, model: selection.model, taskId };
         }
         for (const imageMessage of imageMessages) {
           messages.push(imageMessage);

@@ -60,6 +60,53 @@ test("visible-browser control actions work on real HTML without touching the use
     return { session, run, calls };
   };
 
+  await t.test("open shadow fields, icon buttons and same-origin frame controls", async () => {
+    const { run } = await fixture();
+    await page.evaluate(() => {
+      const root = document.body.appendChild(document.createElement("div")).attachShadow({mode:"open"});
+      root.innerHTML = '<label id="q">Find music</label><input role="searchbox" aria-labelledby="q"><button><svg width="20" height="16"><title>Listen</title></svg></button>';
+      root.querySelector("button").onclick = () => window.playClicks = (window.playClicks || 0) + 1;
+      const frame = document.body.appendChild(document.createElement("iframe"));
+      frame.contentDocument.body.innerHTML = '<input placeholder="City"><input type="submit" value="Choose"><input role="textbox" type="password" aria-label="Secret">';
+    });
+    const find = async query => (await run("desktop_browser_read", {query})).controls;
+    assert.deepEqual(await find("Secret"), []);
+    const [field] = await find("MUSIC");
+    await run("desktop_browser_fill", {ref:field.ref, text:"Björk"});
+    assert.equal(await page.getByRole("searchbox").inputValue(), "Björk");
+    await run("desktop_browser_click", {ref:(await find("Listen"))[0].ref});
+    assert.equal(await page.evaluate(() => window.playClicks), 1);
+    const [city] = await find("City");
+    assert.ok(city.rect.y > 100);
+    await run("desktop_browser_fill", {ref:city.ref, text:"Sarajevo"});
+    assert.equal(await page.frameLocator("iframe").getByPlaceholder("City").inputValue(), "Sarajevo");
+    assert.equal((await find("Choose"))[0].role, "button");
+  });
+
+  await t.test("visible text matches even when an accessible label differs", async () => {
+    const { run } = await fixture();
+    const result = await run("desktop_browser_read", {query:"Go"});
+    const button = result.controls.find(c => c.visibleText === "Go");
+    assert.equal(button.name, "Search");
+    await run("desktop_browser_click", {ref:button.ref}, async (_, input) => {
+      assert.equal(input.control.visibleText, "Go");
+      return true;
+    });
+    assert.equal(await page.evaluate(() => window.submissions), 1);
+  });
+
+  await t.test("a newly covered button is rejected and omitted on refresh", async () => {
+    const { run } = await fixture();
+    const read = () => run("desktop_browser_read", {query:"Search"});
+    const button = (await read()).controls.find(c => c.role === "button");
+    await page.evaluate(() => {
+      document.body.appendChild(document.createElement("div")).style.cssText = "position:fixed;inset:0;z-index:999";
+    });
+    await assert.rejects(run("desktop_browser_click", {ref:button.ref}), /control changed/);
+    assert.deepEqual((await read()).controls, []);
+    assert.equal(await page.evaluate(() => window.submissions), 0);
+  });
+
   await t.test("placeholder-only Search field is filled, verified and submitted once", async () => {
     const { run } = await fixture();
     let observation = await run("desktop_browser_read");

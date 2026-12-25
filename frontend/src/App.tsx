@@ -430,6 +430,7 @@ function ToolPermissionDialog({ request, client, onClose, onError }: { request: 
 }
 
 function formatPermissionInput(toolName: string, input: Record<string, unknown>): string {
+  if (toolName === "desktop_terminal_run") return JSON.stringify({ command: input.command }, null, 2);
   const sensitive = /password|secret|token|api.?key|authorization/i;
   const fillLooksSensitive = toolName === "browser_fill" && /password|secret|token|api.?key/i.test(String(input.selector ?? ""));
   const redact = (key: string, value: unknown): unknown => {

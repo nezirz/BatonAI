@@ -353,3 +353,38 @@ test("invalid local correction output is rejected", async t => {
   t.mock.method(OllamaProvider.prototype, "chat", async () => ({ model: "local-chat", content: "not json", toolCalls: [] }));
   await assert.rejects(new ModelManagementService(catalog, secrets).suggestVoiceCorrection("run pwd"), /Edit the text/);
 });
+
+test("large observations keep the spoken command and complete field references", () => {
+  const controls = Array.from({length: 200}, (_, i) => ({role:"link", name:"Site " + i, ref:"b1:c" + i}));
+  controls.push({role:"textbox", name:"Search", ref:"b1:c200"});
+  const content = JSON.stringify({controls, text:"Large page ".repeat(3000)});
+  const command = "Search for It's My Life";
+  const context = compactTextContext([{role:"user", content:command}, ...toolTurn("desktop_browser_read", {}, content)], {contextWindow:1024});
+  assert.equal(context.messages[0].content, command);
+  assert.equal(JSON.parse(context.messages.at(-1).content).controls[0].ref, "b1:c200");
+  assert.ok(context.estimatedInputTokens <= 697);
+});
+
+test("a repeating model cannot resend a denied Terminal command or loop indefinitely", async () => {
+  let attempts = 0, rounds = 0;
+  const router = {chat: async () => ({
+    selection:{model:{id:"local",provider:"ollama"}},
+    response:{model:"local",content:"",toolCalls:[{id:String(++rounds), name:"desktop_terminal_run", arguments:{command:"pwd"}}]}
+  })};
+  const tools = {definitions:()=>[], execute:async () => { attempts++; throw new Error("Denied"); }};
+  const result = await new AgentEngine(router,tools).run({messages:[{role:"user",content:"Run pwd"}], authorizeTool:async()=>false});
+  assert.equal(attempts, 1);
+  assert.equal(rounds, 3);
+  assert.match(result.messages.at(-2).content, /Denied/);
+});
+
+test("Terminal ignores saved allow and never saves a blanket approval", async () => {
+  const {PermissionManager} = await import("../dist/agent/permission-manager.js");
+  let prompts = 0;
+  const permissions = new PermissionManager({permissionRule:()=>"allow",setPermissionRule:()=>assert.fail()}, async () => {
+    prompts++;
+    return {allowed:true,remember:"allow"};
+  });
+  await permissions.authorize("desktop_terminal_run",{command:"pwd"});
+  assert.equal(prompts,1);
+});
