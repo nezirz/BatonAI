@@ -92,7 +92,7 @@ h1 { font: 700 26px Manrope, sans-serif; letter-spacing: -.8px; margin-bottom: 6
 .voice-dialogue button { padding: 5px 8px; border: 1px solid #526c5a; border-radius: 5px; background: #23382a; color: #def0e2; font: inherit; }
 .voice-dialogue button:disabled { opacity: .45; }
 .compact-outcome { max-width: 100%; max-height: 72px; overflow: auto; overflow-wrap: anywhere; padding: 7px 12px; border-radius: 12px; color: #e4eee6; background: rgba(21,29,24,.95); font-size: 12px; line-height: 18px; }
-.compact-error { width: 100%; max-height: 38px; overflow: auto; padding: 0 8px; color: #efaaa0; font-size: 9px; line-height: 1.35; }
+.compact-error { width: 100%; max-height: 72px; overflow: auto; overflow-wrap: anywhere; padding: 7px 12px; border-radius: 12px; border: 1px solid rgba(150,70,60,.6); background: rgba(46,22,20,.95); color: #f2b4aa; font-size: 12px; line-height: 18px; }
 .compact-agent .agent-heading, .compact-agent .agent-layout, .compact-agent > .agent-page > .alert { display: none; }
 .app-shell.simple-settings { display: block; width: 100vw; height: 100vh; min-height: 0; overflow: auto; background: radial-gradient(ellipse at 75% -20%, rgba(59, 97, 77, .12), transparent 50%), #101313; }
 .simple-settings .sidebar, .simple-settings .topbar { display: none; }
@@ -133,3 +133,18 @@ h1 { font: 700 26px Manrope, sans-serif; letter-spacing: -.8px; margin-bottom: 6
 @media (max-width: 700px) { .simple-settings .page-wrap { padding: 22px 18px; }.simple-home-heading { align-items: flex-start; flex-direction: column; }.simple-model-add-row { flex-direction: column; }.simple-config-capabilities { display: none; } }
 .composer-actions { display: flex; align-items: center; gap: 12px; min-width: 0; }.attach-button { display: inline-flex; align-items: center; gap: 3px; color: #9fbaa4; border: 1px solid #344039; border-radius: 4px; padding: 4px 7px; font-size: 8px; cursor: pointer; white-space: nowrap; }.attach-button:hover { color: #c5e8ca; border-color: #536b58; }.attach-button input { display: none; }.attachment-list { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 0 7px; }.attachment-chip { max-width: 180px; display: flex; align-items: center; gap: 5px; border: 1px solid #344039; border-radius: 4px; background: #19201b; color: #a9b5aa; padding: 3px 5px; font-size: 8px; }.attachment-chip img { width: 20px; height: 20px; object-fit: cover; border-radius: 2px; }.attachment-chip span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }.attachment-chip button { border: 0; background: transparent; color: #89968c; padding: 0 2px; }.message-image { display: block; max-width: min(480px, 100%); max-height: 320px; object-fit: contain; margin-top: 8px; border: 1px solid #36433a; border-radius: 6px; background: #0e120f; }
 .voice-session-button { border: 1px solid #344039; border-radius: 4px; padding: 4px 8px; background: #171d1a; color: #a9c8ae; font-size: 8px; white-space: nowrap; }.voice-session-button:hover:not(:disabled) { border-color: #6b9873; background: #1d2a21; }.voice-session-button.active { color: #f0bbb2; border-color: #744740; background: #2d1e1d; }.voice-session-status { display: flex; align-items: center; gap: 8px; padding: 0 2px 8px; color: #a8b8aa; font-size: 9px; }.voice-session-status strong { color: #bde6c1; white-space: nowrap; }.voice-session-status > span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }.voice-live-dot { width: 7px; height: 7px; flex: 0 0 7px; border-radius: 50%; background: #87d696; box-shadow: 0 0 9px rgba(132, 212, 150, .6); animation: voice-pulse 1.4s infinite ease-in-out; }@keyframes voice-pulse { 50% { opacity: .35; } }
+
+/* Compact progress reflects execution stages instead of replacing the command. */
+.compact-progress { width: 100%; display: flex; align-items: center; gap: 8px; padding: 1px 10px; color: #b8ccc2; font: 11px/18px 'DM Sans', ui-sans-serif, system-ui, sans-serif; }
+.compact-progress-dot { flex: 0 0 7px; height: 7px; background: #85bffa; border-radius: 50%; animation: task-pulse 1.2s ease-in-out infinite; }
+@keyframes task-pulse { 50% { opacity: .35; box-shadow: 0 0 0 4px rgba(133,191,250,.14); } }
+.compact-progress-label { flex: 1; min-width: 0; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
+.compact-progress time { color: #b3c2bb; font-variant-numeric: tabular-nums; }
+.compact-task-menu summary, .voice-review-menu summary { list-style: none; cursor: pointer; color: #9baea1; }
+.compact-task-menu summary::-webkit-details-marker, .voice-review-menu summary::-webkit-details-marker { display: none; }
+.compact-task-menu[open] { flex: 0 1 auto; }
+.compact-task-menu button { display: block; border: 1px solid #526c5a; border-radius: 5px; padding: 3px 6px; background: #23382a; color: #def0e2; font: inherit; }
+.voice-review-menu summary { font-size: 10px; }
+.voice-reference { margin-top: 8px !important; }
+.voice-review-menu:not([open]) .voice-review-actions { display: none; }
+@media (prefers-reduced-motion: reduce) { .compact-progress-dot { animation: none; } }

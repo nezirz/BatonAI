@@ -15,7 +15,8 @@ export interface AgentRunOptions {
   signal?: AbortSignal;
 }
 
-export type AgentStreamEvent = { type: "text"; text: string } | { type: "round"; round: number } | { type: "task"; taskId: string };
+export type AgentProgressPhase = "model" | "prepare" | "approval" | "execute" | "observe" | "verify";
+export type AgentStreamEvent = { type: "text"; text: string } | { type: "round"; round: number } | { type: "task"; taskId: string } | { type: "progress"; phase: AgentProgressPhase; round: number; tool?: string };
 
 export class AgentEngine {
   constructor(private readonly router: ModelRouter, private readonly tools: ToolRegistry, private readonly history?: TaskHistoryStore) {}
@@ -33,6 +34,9 @@ export class AgentEngine {
     let repeatedRounds = 0;
     let automation = false;
     const command = (messages.filter(message => message.role === "user" && !message.name).at(-1)?.content ?? "").trim().replace(/[.!?]+$/, "");
+    // An explicit browser/desktop instruction does not need extended reasoning on its first round.
+    automation = /^(?:please\s+)?(?:open|launch|click|tap|search|navigate|visit|fill|type|press|scroll|switch|play|read|close)\b/i.test(command)
+      && /\b(?:browser|brave|safari|chrome|edge|website|page|tab|window|youtube|terminal|app|button|field|video|song|link)\b|https?:\/\//i.test(command);
     const clickTarget = command.replace(/^(?:please\s+)?(?:click|tap)\b/i, "");
     const singleClickTask = command.length <= 200 && clickTarget !== command && /\b(?:song|video|track)\b/i.test(clickTarget) && !/\b(?:and|or|then|after|before|next|also|until|while|wait|search|type|fill|open|play|run|delete|remove|repeat|twice|double|click|tap|select|press|scroll|close|launch|switch|navigate|each|both|every|all|multiple|plus|followed|times|videos|buttons|links|items|results|songs)\b|[.,;:\n&+/]/i.test(clickTarget);
     let clicks = 0;
@@ -42,6 +46,7 @@ export class AgentEngine {
       if (taskId) onEvent?.({ type: "task", taskId });
       for (let round = 0; round <= maxRounds; round++) {
         throwIfAborted(options.signal);
+        onEvent?.({ type: "progress", phase: verificationOnly ? "verify" : "model", round: round + 1 });
         const contextMessages = compactImageContext(messages).messages;
         const verificationController = verificationOnly ? new AbortController() : undefined;
         const verificationTimer = verificationController ? setTimeout(() => verificationController.abort(new Error("Final verification timed out")), 3000) : undefined;
@@ -91,10 +96,13 @@ export class AgentEngine {
             result = { duplicateSuppressed: true, previousResult: terminalCommandResults.get(terminalCommand), message: "Already attempted. Do not retry." };
           } else {
             onlyRepeatedCommands = false;
+            onEvent?.({ type: "progress", phase: "prepare", round: round + 1, tool: call.name });
             const authorize: ToolPermission = async (toolName, input) => {
+              onEvent?.({ type: "progress", phase: "approval", round: round + 1, tool: toolName });
               try {
                 const allowed = await options.authorizeTool(toolName, input);
                 if (taskId) this.history?.recordPermission(taskId, toolName, allowed);
+                if (allowed) onEvent?.({ type: "progress", phase: "execute", round: round + 1, tool: toolName });
                 return allowed;
               } catch (error) {
                 if (taskId) this.history?.recordPermission(taskId, toolName, false);
@@ -105,6 +113,7 @@ export class AgentEngine {
             catch (error) { result = { error: error instanceof Error ? error.message : String(error) }; }
             if (terminalCommand !== undefined) terminalCommandResults.set(terminalCommand, result);
           }
+          onEvent?.({ type: "progress", phase: "observe", round: round + 1, tool: call.name });
           const imageResult = isAgentToolImageResult(result) ? result : undefined;
           if (["desktop_click_at", "desktop_click", "desktop_browser_click", "browser_click"].includes(call.name)) {
             if (!(result && typeof result === "object" && "error" in result)) clicks++;

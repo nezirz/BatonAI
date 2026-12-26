@@ -50,9 +50,20 @@ export class ModelRouter {
         return model.local && isProviderEndpointLocal(model.provider, provider.config.baseUrl);
       });
 
-    const selected = policy.preferredModelId
+    let selected = policy.preferredModelId
       ? eligible.find(model => model.id === policy.preferredModelId || `${model.provider}:${model.id}` === policy.preferredModelId)
       : [...eligible].sort((a, b) => (b.priority ?? 0) - (a.priority ?? 0))[0];
+    if (!selected && policy.preferredModelId && !policy.privateData && policy.task !== "private") {
+      // An explicitly selected model is the user's authorization for that provider,
+      // including cloud. Private policies still require a verified local model.
+      const preferred = this.models.find(model =>
+        this.providers.has(model.provider) &&
+        (model.id === policy.preferredModelId || `${model.provider}:${model.id}` === policy.preferredModelId));
+      if (preferred && (!policy.task || !preferred.tasks || preferred.tasks.includes(policy.task)) &&
+          (!requirements.vision || (preferred.capabilities.vision && this.providers.get(preferred.provider)!.supportsVision(preferred.id)))) {
+        selected = preferred;
+      }
+    }
     if (!selected) {
       if (requirements.vision) throw new Error("No eligible vision-capable model is configured under the current data policy");
       const reason = policy.privateData || policy.task === "private" ? "No eligible local model is configured for private data" : "No eligible model is configured; cloud models require explicit permission";

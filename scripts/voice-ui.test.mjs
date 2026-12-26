@@ -46,6 +46,7 @@ const client = {
     window.requests.push(structuredClone(params));
     const taskId = 'task-' + window.requests.length;
     onEvent({ type: 'task', taskId });
+    onEvent({ type: 'progress', phase: 'execute', round: 1, tool: 'desktop_open_application' });
     if (window.holdAgent) await new Promise(resolve => { window.releaseAgent = resolve; });
     const messages = [...params.messages,
       { role: 'assistant', content: '', toolCalls: [{ id: taskId, name: 'desktop_open_application', arguments: { application: 'Brave Browser' } }] },
@@ -172,7 +173,15 @@ test("voice review, correction, execution, and follow-up context work in the Rea
     await page.waitForFunction(() => window.captureOn);
     await page.evaluate(value => { window.voiceQueue.push(value); window.speechEnd(); }, text);
   };
-  const reviewed = () => page.getByRole("button", { name: "Yes", exact: true }).waitFor();
+  const reviewed = async () => {
+    await page.getByText("Confirm this command by voice.", { exact: true }).waitFor();
+    const menu = page.locator(".voice-review-menu");
+    if (!await menu.getAttribute("open") && !await menu.evaluate(el => el.open)) {
+      assert.equal(await page.getByRole("button", { name: "Yes", exact: true }).isVisible(), false);
+      await page.getByLabel("Voice options").click();
+    }
+    await page.getByRole("button", { name: "Yes", exact: true }).waitFor();
+  };
   await start();
   await speak("Open the wrong app");
   await reviewed();
@@ -231,11 +240,15 @@ test("voice review, correction, execution, and follow-up context work in the Rea
   await page.evaluate(() => { window.holdRefresh = true; window.holdAgent = true; });
   await speak("yes");
   await page.waitForFunction(() => typeof window.releaseAgent === 'function');
-  assert.equal(await page.getByRole("textbox", { name: "Command for BatonAI" }).inputValue(), "Working…");
+  assert.equal(await page.getByRole("textbox", { name: "Command for BatonAI" }).inputValue(), "click the first video");
+  await page.getByText("Running open application", { exact: true }).waitFor();
+  await page.waitForFunction(() => document.querySelector('.compact-progress time')?.textContent !== "0:00");
+  assert.equal(await page.getByRole("button", { name: "Stop task (Esc)", exact: true }).isVisible(), false);
   assert.equal(await page.evaluate(() => window.captureOn), false);
   await page.evaluate(() => { window.holdAgent = false; window.releaseAgent(); });
   await page.waitForFunction(() => window.refreshPending && window.captureOn, undefined, { timeout: 3000 });
-  assert.notEqual(await page.getByRole("textbox", { name: "Command for BatonAI" }).inputValue(), "Working…");
+  assert.equal(await page.getByRole("textbox", { name: "Command for BatonAI" }).inputValue(), "");
+  assert.equal(await page.locator(".compact-progress").count(), 0);
   await page.evaluate(() => { window.holdRefresh = false; window.releaseRefresh(); });
   assert.deepEqual(errors, []);
 });

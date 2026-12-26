@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { ModelManagementBridgeClient } from "../../src/bridge/management-bridge-client.js";
+import type { AgentProgressPhase } from "../../src/agent/agent-engine.js";
 import type { AgentRunHistory } from "../../src/agent/task-history-store.js";
 import type { StoredAgentRun, StoredPermissionEffect } from "../../src/models/catalog-store.js";
 import type { ChatMessage, ImageContent, ModelDescriptor, TaskKind } from "../../src/providers/base/types.js";
@@ -35,6 +36,24 @@ export function AgentView({ client, models, preferredModelId, onPreferredModelCh
   const [currentTaskId, setCurrentTaskId] = useState("");
   const [busy, setBusy] = useState(false);
   const [cancelling, setCancelling] = useState(false);
+  const [activeCommand, setActiveCommand] = useState("");
+  const [progress, setProgress] = useState("Preparing request");
+  const [startedAt, setStartedAt] = useState(0);
+  const [elapsed, setElapsed] = useState(0);
+  const stopRun = useCallback(() => {
+    if (!activeRun.current) return;
+    setCancelling(true);
+    activeRun.current.abort(new Error("Stopped by user"));
+  }, []);
+  useEffect(() => {
+    if (!busy || !startedAt) return;
+    const tick = () => setElapsed(Math.floor((Date.now() - startedAt) / 1000));
+    tick();
+    const timer = window.setInterval(tick, 250);
+    const escape = (event: KeyboardEvent) => { if (event.key === "Escape" && !event.defaultPrevented) stopRun(); };
+    window.addEventListener("keydown", escape);
+    return () => { window.clearInterval(timer); window.removeEventListener("keydown", escape); };
+  }, [busy, startedAt, stopRun]);
   const activeRun = useRef<AbortController | null>(null);
   const [streamingText, setStreamingText] = useState("");
   const [outcome, setOutcome] = useState("");
@@ -97,6 +116,10 @@ export function AgentView({ client, models, preferredModelId, onPreferredModelCh
     const controller = new AbortController();
     activeRun.current = controller;
     setOutcome("");
+    setActiveCommand(text);
+    setProgress("Preparing request");
+    setStartedAt(Date.now());
+    setElapsed(0);
     setCancelling(false);
     setConversation(nextMessages);
     setInput(""); setBusy(true); setLocalError(""); setStreamingText("");
@@ -112,6 +135,8 @@ export function AgentView({ client, models, preferredModelId, onPreferredModelCh
       }, event => {
         if (event.type === "text") setStreamingText(current => current + event.text);
         else if (event.type === "task") { runTaskId = event.taskId; setCurrentTaskId(event.taskId); }
+        else if (event.type === "progress") setProgress(progressLabel(event.phase, event.tool));
+        else if (event.type === "round") setProgress("Preparing next action");
       }, controller.signal);
       setConversation(restoreLocalImages(result.messages, nextMessages));
       setOutcome(result.response.content.trim());
@@ -339,7 +364,8 @@ export function AgentView({ client, models, preferredModelId, onPreferredModelCh
 
   const newChat = () => { if (activeRun.current) return; void stopVoiceSession(); setConversation([]); setAttachedImages([]); setCurrentTaskId(""); setLocalError(""); setStreamingText(""); };
 
-  const compactText = voiceSessionOn ? voiceDraft.text || (voiceTranscribing ? "Transcribing locally…" : busy ? "Working…" : "") : input;
+  const compactText = busy ? activeCommand : voiceSessionOn ? voiceDraft.text : input;
+  const elapsedLabel = `${Math.floor(elapsed / 60)}:${String(elapsed % 60).padStart(2, "0")}`;
   const compactRows = Math.min(5, Math.max(1, compactText.split("\n").reduce((count, line) => count + Math.max(1, Math.ceil(line.length / 43)), 0)));
   useEffect(() => {
     const panel = compactPanel.current;
@@ -365,24 +391,36 @@ export function AgentView({ client, models, preferredModelId, onPreferredModelCh
         <div className="compact-command-actions">
           <button className={`compact-action mic ${voiceSessionOn ? "active" : ""}`} onClick={toggleVoiceSession} disabled={!voiceSessionOn && (busy || voiceBusy || models.length === 0)} title={voiceSessionOn ? "Stop voice conversation" : "Start hands-free voice conversation"} aria-label={voiceSessionOn ? "Stop voice conversation" : "Start voice conversation"}>{voiceSessionOn ? "■" : "●"}</button>
           <button className={`compact-action cloud ${allowCloud ? "enabled" : ""}`} onClick={() => setAllowCloud(current => !current)} disabled={busy} title="Allow cloud models for the next task" aria-label={allowCloud ? "Cloud models allowed for next task" : "Cloud models off"}>◇</button>
-          {busy ? <button className="compact-action stop" onClick={() => { setCancelling(true); activeRun.current?.abort(new Error("Stopped by user")); }} title={cancelling ? "Stopping task" : "Stop task"} aria-label="Stop task">×</button> : <button className="compact-action send" onClick={() => void run()} disabled={voiceSessionOn || voiceBusy || !input.trim() || models.length === 0} title="Run command" aria-label="Run command">↑</button>}
+          {!busy && <button className="compact-action send" onClick={() => void run()} disabled={voiceSessionOn || voiceBusy || !input.trim() || models.length === 0} title="Run command" aria-label="Run command">↑</button>}
         </div>
       </div>
+      {busy && <div className="compact-progress" role="status" aria-label="Task progress">
+        <span className="compact-progress-dot" aria-hidden="true" />
+        <span className="compact-progress-label">{cancelling ? "Stopping…" : progress}</span>
+        <time aria-label="Elapsed time">{elapsedLabel}</time>
+        <details className="compact-task-menu"><summary aria-label="Task actions" title="Task actions">⋯</summary>
+          <button disabled={cancelling} onClick={stopRun}>Stop task (Esc)</button>
+        </details>
+      </div>}
       {voiceSessionOn && !busy && <div className="voice-dialogue" role="group" aria-label="Review voice command">
-        <p role="status">{voiceTranscribing ? "Transcribing locally…" : voiceDraftPrompt(voiceDraft)}</p>
+        <p role="status">{voiceTranscribing ? "Transcribing locally…" : voiceDraft.phase === "confirm" ? "Confirm this command by voice." : voiceDraft.phase === "revise" ? "What should I change?" : "Listening for a command."}</p>
         {voiceQuestion && <p className="voice-question">Local suggestion: {voiceQuestion}</p>}
         {voiceDraft.heard && voiceDraft.heard !== voiceDraft.text && <p className="voice-heard">Originally heard: {voiceDraft.heard}</p>}
         {voiceEditing ? <>
           <textarea aria-label="Edit recognized command" rows={3} maxLength={4000} value={voiceDraft.text} onChange={event => updateVoiceDraft({ ...voiceDraftRef.current, phase: "confirm", text: event.target.value })} />
           <button onClick={() => void restartVoiceDraft({ ...voiceDraftRef.current, phase: "confirm" })} disabled={!voiceDraft.text.trim()}>Review edited command</button>
-        </> : voiceDraft.text && <div className="voice-review-actions">
+        </> : voiceDraft.text && <details className="voice-review-menu">
+          <summary aria-label="Voice options">Voice options</summary>
+          <p className="voice-reference">{voiceDraftPrompt(voiceDraft)}</p>
+          <div className="voice-review-actions">
           <button onClick={() => void confirmVoiceDraft()} disabled={voiceBusy || voiceDraft.phase !== "confirm"}>Yes</button>
           <button onClick={() => void restartVoiceDraft({ ...voiceDraftRef.current, phase: "revise" })} disabled={voiceBusy || voiceDraft.phase === "revise"}>No</button>
           <button onClick={() => void restartVoiceDraft(emptyVoiceDraft())}>Repeat</button>
           <button onClick={() => void restartVoiceDraft(emptyVoiceDraft())}>Cancel</button>
           <button onClick={() => void restartVoiceDraft(voiceDraftRef.current, true)} disabled={voiceBusy}>Edit text</button>
           <button onClick={() => void suggestVoiceCorrection()} disabled={voiceBusy}>Suggest correction locally</button>
-        </div>}
+          </div>
+        </details>}
       </div>}
       {outcome && !localError && !voiceDraft.text && !voiceTranscribing && !input &&
         <div className="compact-outcome" role="status">{outcome}</div>}
@@ -408,7 +446,7 @@ export function AgentView({ client, models, preferredModelId, onPreferredModelCh
         <div className="chat-messages">
           {messages.filter(isVisibleMessage).length === 0 && !busy ? <div className="chat-empty"><span className="chat-empty-mark">✳</span><h2>What should BatonAI do?</h2><p>Ask for a task. BatonAI will use the configured model and request permission before each tool action.</p><div className="starter-prompts"><button onClick={() => setInput("Open https://example.com and summarize the page")}>Read a web page <span>↗</span></button><button onClick={() => setInput("Help me plan the steps for this task: ")}>Plan a task <span>→</span></button></div></div> : messages.filter(isVisibleMessage).map((message, index) => message.role === "tool" ? <details className="tool-result" key={`${index}-${message.name}`}><summary><span className="tool-chip">TOOL</span>{message.name ?? "Tool result"}</summary><pre>{message.content}</pre></details> : <div className={`chat-message ${message.role}`} key={index}><div className="message-avatar">{message.role === "user" ? "Y" : "B"}</div><div><div className="message-author">{message.role === "user" ? message.name ?? "You" : "BatonAI"}</div>{message.content && <p>{message.content}</p>}{message.images?.map((image, imageIndex) => <img className="message-image" key={`${index}-image-${imageIndex}`} src={`data:${image.mediaType};base64,${image.data}`} alt={`Attached image ${imageIndex + 1}`} />)}</div></div>)}
           {busy && streamingText && <div className="chat-message assistant streaming-message"><div className="message-avatar">B</div><div><div className="message-author">BatonAI</div><p>{streamingText}</p></div></div>}
-          {busy && <div className="thinking-row"><span className="thinking-dots"><i /><i /><i /></span><span>Working with the selected model…</span></div>}
+          {busy && <div className="thinking-row"><span className="thinking-dots"><i /><i /><i /></span><span>{cancelling ? "Stopping…" : progress} · {elapsedLabel}</span></div>}
           <div className="chat-end" />
         </div>
 
@@ -418,10 +456,22 @@ export function AgentView({ client, models, preferredModelId, onPreferredModelCh
           <textarea value={input} onChange={event => setInput(event.target.value)} onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); void run(); } }} placeholder="Message BatonAI…" rows={2} disabled={busy || voiceSessionOn || voiceBusy || models.length === 0} />
           <div className="composer-bottom"><div className="composer-actions"><label className="attach-button">＋ Image<input type="file" accept="image/png,image/jpeg,image/webp" multiple onChange={event => { void attachFiles(event.target.files); event.target.value = ""; }} disabled={busy || voiceSessionOn || voiceBusy || models.length === 0} /></label><button className={`voice-session-button ${voiceSessionOn ? "active" : ""}`} onClick={toggleVoiceSession} disabled={!voiceSessionOn && (busy || voiceBusy || models.length === 0)} aria-pressed={voiceSessionOn}>{voiceBusy ? voiceTranscribing ? "Transcribing…" : "Starting…" : voiceSessionOn ? "■ Stop voice conversation" : "🎙 Start voice conversation"}</button><div className="privacy-controls"><label className="toggle-label"><input type="checkbox" checked={privateData || task === "private"} onChange={event => { setPrivateData(event.target.checked); if (event.target.checked) setAllowCloud(false); }} disabled={task === "private"} /><span className="toggle-track" /><span>Keep this task local</span></label><label className="toggle-label cloud-toggle"><input type="checkbox" checked={allowCloud} onChange={event => setAllowCloud(event.target.checked)} disabled={privateData || task === "private"} /><span className="toggle-track" /><span>Allow cloud models</span></label></div></div><button className="send-button" onClick={() => void run()} disabled={busy || voiceSessionOn || voiceBusy || (!input.trim() && attachedImages.length === 0) || models.length === 0} title="Run task">{busy ? "…" : "↑"}</button></div>
         </div>
-        <div className="chat-footnote">Cloud is off unless you enable it. Private tasks are pinned to a verified loopback model.</div>
+        <div className="chat-footnote">Your selected model is used directly, including cloud models. Private tasks stay pinned to a verified loopback model.</div>
       </section>
     </div>
   </div>;
+}
+
+function progressLabel(phase: AgentProgressPhase, tool?: string): string {
+  const action = tool ? tool.replace(/^desktop_browser_/, "browser ").replace(/^desktop_/, "").replaceAll("_", " ") : "action";
+  switch (phase) {
+    case "model": return "Waiting for model";
+    case "prepare": return `Preparing ${action}`;
+    case "approval": return `Checking permission · ${action}`;
+    case "execute": return `Running ${action}`;
+    case "observe": return `Checking result · ${action}`;
+    case "verify": return "Verifying result";
+  }
 }
 
 function isVisibleMessage(message: ChatMessage): boolean {

@@ -47,6 +47,9 @@ test("OpenRouter free uses the compatible wire format and requires cloud permiss
   assert.ok(chunks.some(({ chunk }) => chunk.type === "text" && chunk.text === "Hello"));
   assert.ok(chunks.some(({ chunk }) => chunk.type === "done"));
   assert.equal(calls[1].body.stream, true);
+  const explicit = await router.chat(request, { allowCloud: false, preferredModelId: "openrouter/free" });
+  assert.equal(explicit.selection.model.id, "openrouter/free");
+  await assert.rejects(router.chat(request, { allowCloud: false, privateData: true, preferredModelId: "compatible:openrouter/free" }), /No eligible/);
 });
 
 test("Ollama calls in separate stream records have distinct indices", async () => {

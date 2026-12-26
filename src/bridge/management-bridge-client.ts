@@ -131,7 +131,7 @@ export class ModelManagementBridgeClient {
     }
     if (message.type === "stream-event" && typeof message.id === "string" && message.event && typeof message.event === "object") {
       const event = message.event as AgentStreamEvent;
-      if ((event.type === "text" && typeof event.text === "string") || (event.type === "round" && typeof event.round === "number") || (event.type === "task" && typeof event.taskId === "string")) this.streamListeners.get(message.id)?.(event);
+      if ((event.type === "text" && typeof event.text === "string") || (event.type === "round" && typeof event.round === "number") || (event.type === "task" && typeof event.taskId === "string") || (event.type === "progress" && ["model", "prepare", "approval", "execute", "observe", "verify"].includes(event.phase) && typeof event.round === "number" && (event.tool === undefined || typeof event.tool === "string"))) this.streamListeners.get(message.id)?.(event);
       return;
     }
     if (message.ok === false && message.id === undefined && !this.authenticated) {
